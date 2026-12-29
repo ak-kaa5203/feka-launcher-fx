@@ -1,0 +1,78 @@
+name: Build feka Launcher FX (Vector Xposed Module)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate Android SDK Tools
+        id: sdk
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+          PL=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)
+          echo "bt=$BT" >> "$GITHUB_OUTPUT"
+          echo "pl=$PL" >> "$GITHUB_OUTPUT"
+
+      - name: Build & Sign FekaLauncherFX.apk
+        run: |
+          BT="${{ steps.sdk.outputs.bt }}"
+          PL="${{ steps.sdk.outputs.pl }}"
+          mkdir -p build/stub_classes build/classes build/dex
+
+          # 1. Compile resources
+          "$BT/aapt2" compile --dir res -o build/compiled.zip
+          "$BT/aapt2" link \
+            -I "$PL/android.jar" \
+            --manifest AndroidManifest.xml \
+            -A assets \
+            --java build/gen \
+            -o build/base.apk \
+            build/compiled.zip
+
+          # 2. Compile compileOnly Xposed stubs (NOT dexed into final APK)
+          find stubs -name '*.java' > build/stubs.txt
+          javac --release 11 -d build/stub_classes @build/stubs.txt
+
+          # 3. Compile module sources against Android SDK + stubs
+          find src build/gen -name '*.java' > build/sources.txt
+          javac --release 11 -cp "$PL/android.jar:build/stub_classes" -d build/classes @build/sources.txt
+
+          # 4. DEX only module classes (runtime provides real Xposed classes)
+          "$BT/d8" --lib "$PL/android.jar" --classpath build/stub_classes --min-api 29 --output build/dex $(find build/classes -name '*.class')
+
+          # 5. Pack classes.dex
+          cp build/base.apk build/unsigned.apk
+          (cd build/dex && zip -u ../unsigned.apk classes.dex)
+
+          # 6. Align & sign
+          "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+          keytool -genkeypair -v \
+            -keystore build/fx.jks -alias feka \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass fekalafx -keypass fekalafx \
+            -dname "CN=feka, O=fekaLab, C=ID"
+
+          "$BT/apksigner" sign \
+            --ks build/fx.jks \
+            --ks-pass pass:fekalafx \
+            --key-pass pass:fekalafx \
+            --ks-key-alias feka \
+            --out build/FekaLauncherFX.apk \
+            build/aligned.apk
+
+          "$BT/apksigner" verify build/FekaLauncherFX.apk
+          ls -lh build/FekaLauncherFX.apk
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: feka-launcher-fx
+          path: build/FekaLauncherFX.apk
