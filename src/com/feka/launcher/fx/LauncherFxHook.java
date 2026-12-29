@@ -281,41 +281,60 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 // Always ensure NO stray blur on Workspace or Hotseat!
                                 resetBackgroundViews(folder);
 
-                                // Subtle deep-teal frosted glass panel (matches Rustify + pill ref!)
-                                Drawable glass = new LiquidGlassDrawable(
-                                        dp(folder, 28f),
-                                        dp(folder, 1.2f),
-                                        0xD41B3544, // frosted deep slate-teal top
-                                        0xDC081B25  // abyssal deep sea bottom
-                                );
+                                // Make native GradientDrawable mBackground transparent so ONLY our
+                                // Rustify frosted LiquidGlassDrawable renders on Folder!
                                 try {
-                                    XposedHelpers.setObjectField(folder, "mBackground", glass);
+                                    Object bgObj = XposedHelpers.getObjectField(folder, "mBackground");
+                                    if (bgObj instanceof android.graphics.drawable.GradientDrawable) {
+                                        android.graphics.drawable.GradientDrawable nativeBg =
+                                                (android.graphics.drawable.GradientDrawable) bgObj;
+                                        nativeBg.setColor(0x00000000);
+                                        nativeBg.setStroke(0, 0x00000000);
+                                    }
                                 } catch (Throwable ignored) {}
+
+                                final Drawable glass = new LiquidGlassDrawable(
+                                        dp(folder, 28f),
+                                        dp(folder, 1.3f),
+                                        0xC8243E4E, // frosted deep slate-teal top (matches dock pill!)
+                                        0xD4071A24  // abyssal deep sea bottom
+                                );
                                 folder.setBackground(glass);
-                                folder.setElevation(dp(folder, 16f));
-                                folder.setClipToOutline(true);
-                                folder.invalidate();
+                                folder.setElevation(dp(folder, 14f));
+                                folder.setClipToOutline(false);
 
-                                // Subtle clean fluid pop (NO forced translation jump -> silky exit!)
-                                folder.animate().cancel();
-                                folder.setTranslationX(0f);
-                                folder.setTranslationY(0f);
-                                folder.setRotation(0f);
-                                folder.setAlpha(0.85f);
-                                folder.setScaleX(0.90f);
-                                folder.setScaleY(0.90f);
-                                folder.animate()
-                                        .alpha(1.0f)
-                                        .scaleX(1.0f)
-                                        .scaleY(1.0f)
-                                        .setDuration(260)
-                                        .setInterpolator(FOLDER_OPEN_INTERP)
-                                        .start();
-
-                                // Fluid staggered wave inside the folder
+                                // Subtle clean fluid pop centered on screen
                                 folder.post(new Runnable() {
                                     @Override
                                     public void run() {
+                                        try {
+                                            // Re-apply after layout so Launcher3 never overwrites our glass
+                                            folder.setBackground(glass);
+                                            folder.invalidate();
+                                            View parent = (View) folder.getParent();
+                                            float targetTx = 0f;
+                                            float targetTy = 0f;
+                                            if (parent != null && folder.getWidth() > 0 && folder.getHeight() > 0) {
+                                                float wantLeft = (parent.getWidth() - folder.getWidth()) * 0.5f;
+                                                float wantTop = (parent.getHeight() - folder.getHeight()) * 0.44f;
+                                                targetTx = wantLeft - folder.getLeft();
+                                                targetTy = wantTop - folder.getTop();
+                                            }
+                                            folder.animate().cancel();
+                                            folder.setRotation(0f);
+                                            folder.setAlpha(0.82f);
+                                            folder.setScaleX(0.89f);
+                                            folder.setScaleY(0.89f);
+                                            folder.animate()
+                                                    .translationX(targetTx)
+                                                    .translationY(targetTy)
+                                                    .alpha(1.0f)
+                                                    .scaleX(1.0f)
+                                                    .scaleY(1.0f)
+                                                    .setDuration(260)
+                                                    .setInterpolator(FOLDER_OPEN_INTERP)
+                                                    .start();
+                                        } catch (Throwable ignored) {}
                                         if (folder instanceof ViewGroup) {
                                             cascadeChildren((ViewGroup) folder, 0, 0, folder);
                                         }
@@ -371,16 +390,14 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                             try {
                                 View folder = (View) param.thisObject;
                                 if (folder == null) return;
-                                // Silky 120Hz shrink-out with zero translation snap!
+                                // Smoothly scale & fade out from its CURRENT centered position (no jump!)
                                 folder.animate().cancel();
-                                folder.setTranslationX(0f);
-                                folder.setTranslationY(0f);
                                 folder.setRotation(0f);
                                 folder.animate()
-                                        .scaleX(0.88f)
-                                        .scaleY(0.88f)
+                                        .scaleX(0.86f)
+                                        .scaleY(0.86f)
                                         .alpha(0f)
-                                        .setDuration(170)
+                                        .setDuration(190)
                                         .setInterpolator(FOLDER_CLOSE_INTERP)
                                         .start();
                             } catch (Throwable ignored) {}
@@ -420,8 +437,17 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            View v = (View) param.thisObject;
-                            if (v != null) resetBackgroundViews(v);
+                            try {
+                                View v = (View) param.thisObject;
+                                if (v == null) return;
+                                resetBackgroundViews(v);
+                                // Clean deep-teal Rustify backdrop directly on App Drawer container
+                                // (never touches home screen; stops dock icon glow bleeding through!)
+                                if (v.getVisibility() == View.VISIBLE) {
+                                    v.setBackground(new LiquidGlassDrawable(
+                                            dp(v, 0f), 0f, 0xF2061A24, 0xF5030E14));
+                                }
+                            } catch (Throwable ignored) {}
                         }
                     });
         } catch (Throwable ignored) {}
