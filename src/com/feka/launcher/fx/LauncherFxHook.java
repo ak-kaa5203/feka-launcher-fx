@@ -97,7 +97,33 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.5.2: Folder-Only Blur Glass + Smooth Close + Drawer Glow Fix active");
+        XposedBridge.log("feka-launcher-fx v1.5.3: Centered Optical-Frost Folder + Smooth Close + Clean Drawer active");
+    }
+
+    private static View getDragLayerSafe(View ref) {
+        try {
+            Object ctx = XposedHelpers.getObjectField(ref, "mActivityContext");
+            if (ctx != null) {
+                java.lang.reflect.Method m = ctx.getClass().getMethod("getDragLayer");
+                Object dl = m.invoke(ctx);
+                if (dl instanceof View) return (View) dl;
+            }
+        } catch (Throwable ignored) {}
+        return (ref.getParent() instanceof View) ? (View) ref.getParent() : findByIdName(ref, "drag_layer");
+    }
+
+    private static View findInDragLayer(View ref, String idName) {
+        try {
+            View dl = getDragLayerSafe(ref);
+            if (dl != null) {
+                int id = ref.getResources().getIdentifier(idName, "id", TARGET_PKG);
+                if (id != 0) {
+                    View v = dl.findViewById(id);
+                    if (v != null) return v;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return findByIdName(ref, idName);
     }
 
     private static float dp(View v, float value) {
@@ -163,11 +189,22 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         return null;
     }
 
-    /** Clean reset — guarantees NO stray blur or alpha leak into Home or App Drawer */
+    /** Only clear stray RenderEffect blur — never force hotseat alpha=1 when AllApps is open! */
+    private static void clearRenderEffects(View ref) {
+        try {
+            if (Build.VERSION.SDK_INT < 31) return;
+            for (String id : new String[]{"workspace", "hotseat"}) {
+                View v = findInDragLayer(ref, id);
+                if (v != null) v.setRenderEffect(null);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** Clean reset — guarantees NO stray blur or alpha leak when returning to Home */
     private static void resetBackgroundViews(View ref) {
         try {
             for (String id : new String[]{"workspace", "hotseat"}) {
-                View v = findByIdName(ref, id);
+                View v = findInDragLayer(ref, id);
                 if (v == null) continue;
                 v.animate().cancel();
                 if (Build.VERSION.SDK_INT >= 31) v.setRenderEffect(null);
@@ -182,7 +219,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
     /** Capture 1/8-scale workspace+hotseat snapshot and blur ONLY for inside the opened Folder */
     private static void captureBlurredBackdrop(View ref) {
         try {
-            View dragLayer = (ref.getParent() instanceof View) ? (View) ref.getParent() : findByIdName(ref, "drag_layer");
+            View dragLayer = getDragLayerSafe(ref);
             if (dragLayer == null || dragLayer.getWidth() <= 0 || dragLayer.getHeight() <= 0) return;
 
             int dw = dragLayer.getWidth();
@@ -193,17 +230,17 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
             Bitmap bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(bmp);
             // Rich muted abyssal ocean base behind any transparent wallpaper pixels
-            c.drawColor(0xFF061B25);
+            c.drawColor(0xFF04141C);
             c.scale(BACKDROP_SCALE, BACKDROP_SCALE);
 
-            View ws = findByIdName(ref, "workspace");
+            View ws = findInDragLayer(ref, "workspace");
             if (ws != null && ws.getVisibility() == View.VISIBLE) {
                 int save = c.save();
                 c.translate(ws.getLeft() + ws.getTranslationX(), ws.getTop() + ws.getTranslationY());
                 ws.draw(c);
                 c.restoreToCount(save);
             }
-            View hs = findByIdName(ref, "hotseat");
+            View hs = findInDragLayer(ref, "hotseat");
             if (hs != null && hs.getVisibility() == View.VISIBLE) {
                 int save = c.save();
                 c.translate(hs.getLeft() + hs.getTranslationX(), hs.getTop() + hs.getTranslationY());
@@ -211,16 +248,12 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                 c.restoreToCount(save);
             }
 
-            // Fast 2-pass separable box blur (radius 4 at 1/8 res => ~32px silky Gaussian blur)
-            fastBoxBlur(bmp, 4, 2);
+            // Ultra-creamy 3-pass box blur (radius 6 at 1/8 res => ~48px silky optical frost)
+            fastBoxBlur(bmp, 6, 3);
 
-            Bitmap old = sBlurredBackdrop;
             sBlurredBackdrop = bmp;
             sBackdropW = dw;
             sBackdropH = dh;
-            if (old != null && !old.isRecycled()) {
-                // Keep GC safe; don't force recycle synchronously if mid-draw
-            }
         } catch (Throwable ignored) {}
     }
 
@@ -310,7 +343,8 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
             canvas.clipPath(GLASS_PATH);
         }
 
-        // 1. Optical frosted blur of ONLY the region strictly behind this folder
+        // 1. Opaque-backed optical frosted blur strictly inside this folder panel
+        //    (blocks sharp unblurred icons from bleeding through the glass!)
         Bitmap bd = sBlurredBackdrop;
         if (bd != null && !bd.isRecycled() && sBackdropW > 0 && sBackdropH > 0) {
             int fl = folder.getLeft();
@@ -321,14 +355,16 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
             int sy1 = clamp(Math.round((ft + h) * BACKDROP_SCALE), sy0 + 1, bd.getHeight());
             SRC_RECT.set(sx0, sy0, sx1, sy1);
             DST_RECT.set(0f, 0f, w, h);
-            GLASS_IMG.setAlpha(205); // strong optical frosted presence behind the tint
+            GLASS_IMG.setAlpha(255);
             canvas.drawBitmap(bd, SRC_RECT, DST_RECT, GLASS_IMG);
+        } else {
+            canvas.drawColor(0xFF061A24);
         }
 
         // 2. Rustify muted deep-teal frosted glass tint (matches dock pill + Rustify sidebar!)
         GLASS_FILL.setShader(new LinearGradient(
                 0f, 0f, 0f, h,
-                0xAE1E3A48, 0xBE061923, Shader.TileMode.CLAMP));
+                0xAE1D3847, 0xC2051822, Shader.TileMode.CLAMP));
         canvas.drawRect(0f, 0f, w, h, GLASS_FILL);
 
         // 3. Cloudy inner white frost glow along top & bottom edges (matches < | > pill ref!)
@@ -585,14 +621,19 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
 
                                 int fw = lp.width;
                                 int fh = lp.height;
-                                View parent = findByIdName(folder, "drag_layer");
-                                if (parent == null || parent.getWidth() <= 0 || parent.getHeight() <= 0) return;
+                                View dl = getDragLayerSafe(folder);
+                                int pw = (dl != null && dl.getWidth() > 0)
+                                        ? dl.getWidth()
+                                        : folder.getResources().getDisplayMetrics().widthPixels;
+                                int ph = (dl != null && dl.getHeight() > 0)
+                                        ? dl.getHeight()
+                                        : folder.getResources().getDisplayMetrics().heightPixels;
 
-                                if (fw > 0 && fh > 0) {
-                                    int wantX = Math.max(0, (parent.getWidth() - fw) / 2);
-                                    int minTop = (int) dp(folder, 54f);
-                                    int maxTop = Math.max(minTop, parent.getHeight() - fh - (int) dp(folder, 128f));
-                                    int wantY = clamp(Math.round((parent.getHeight() - fh) * 0.46f), minTop, maxTop);
+                                if (fw > 0 && fh > 0 && pw > 0 && ph > 0) {
+                                    int wantX = Math.max(0, (pw - fw) / 2);
+                                    int minTop = (int) dp(folder, 64f);
+                                    int maxTop = Math.max(minTop, ph - fh - (int) dp(folder, 132f));
+                                    int wantY = clamp(Math.round((ph - fh) * 0.45f), minTop, maxTop);
                                     setIntFieldSafe(lp, "x", wantX);
                                     setIntFieldSafe(lp, "y", wantY);
                                     folder.setLayoutParams(lp);
@@ -702,6 +743,23 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 if (fam == null) return;
                                 setObjFieldSafe(fam, "mFolderOpenInterpolator", FOLDER_OPEN_INTERP);
                                 setObjFieldSafe(fam, "mFolderCloseInterpolator", FOLDER_CLOSE_INTERP);
+                            } catch (Throwable ignored) {}
+                        }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                boolean isOpening = (Boolean) param.args[0];
+                                Object res = param.getResult();
+                                if (!isOpening && res instanceof android.animation.AnimatorSet) {
+                                    android.animation.AnimatorSet set = (android.animation.AnimatorSet) res;
+                                    for (android.animation.Animator child : set.getChildAnimations()) {
+                                        if (child != null && child.getDuration() > 0) {
+                                            long scaled = Math.min(340L, Math.round(child.getDuration() * 1.45f));
+                                            child.setDuration(scaled);
+                                        }
+                                    }
+                                }
                             } catch (Throwable ignored) {}
                         }
                     });
@@ -846,7 +904,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                         protected void afterHookedMethod(MethodHookParam param) {
                             try {
                                 View v = (View) param.thisObject;
-                                if (v != null) resetBackgroundViews(v);
+                                if (v != null) clearRenderEffects(v);
                             } catch (Throwable ignored) {}
                         }
                     });
@@ -922,8 +980,9 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                             0xA6091B24
                                     ));
                                     hotseat.setPadding(padH, padV, padH, padV);
-                                    hotseat.setElevation(dp(hotseat, 4f));
                                 }
+                                // Keep elevation at 0 so the dock pill never floats above App Drawer or Folder!
+                                hotseat.setElevation(0f);
                                 if (Build.VERSION.SDK_INT >= 31) {
                                     hotseat.setRenderEffect(null);
                                 }
