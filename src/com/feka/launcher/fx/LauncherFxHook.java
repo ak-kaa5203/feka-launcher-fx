@@ -58,7 +58,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
     private static final OvershootInterpolator ITEM_INTERP = new OvershootInterpolator(1.6f);
     private static final Interpolator FOLDER_OPEN_INTERP = new PathInterpolator(0.16f, 1.0f, 0.28f, 1.0f);
     private static final Interpolator FOLDER_CLOSE_INTERP = new PathInterpolator(0.32f, 0.0f, 0.16f, 1.0f);
-    private static final float HOTSEAT_LIFT_DP = 26f;
+    private static final float HOTSEAT_LIFT_DP = 22f; // applied ON TOP of native 26dp bottom inset => ~48dp clear!
 
     private static final Paint PREVIEW_BASE = new Paint(Paint.ANTI_ALIAS_FLAG);
     private static final Paint PREVIEW_GLOW = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -95,6 +95,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookTouchJiggle("com.android.launcher3.BubbleTextView", lpparam.classLoader);
         hookTouchJiggle("com.android.launcher3.folder.FolderIcon", lpparam.classLoader);
         hookGrid4x6Hotseat5(lpparam.classLoader);
+        hookSquareWorkspaceCells(lpparam.classLoader);
         hookPreviewBackgroundGlass(lpparam.classLoader);
         hookFolderGlassAndMorph(lpparam.classLoader);
         hookFolderAnimationManager(lpparam.classLoader);
@@ -103,7 +104,59 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.6.2: Clean Raised 5-Dock + Silky Slow Folder Open + GPU Frost Glass active");
+        XposedBridge.log("feka-launcher-fx v1.7.0: True 1:1 Square 4x6 Grid + Raised 5-Dock + GPU Frost Glass active");
+    }
+
+    /**
+     * Enforce TRUE 1:1 HyperOS-style square cells (cellWidth == cellHeight) on Workspace pages
+     * so horizontal & vertical icon gaps match pixel-for-pixel and 2x2/4x1 card widgets sit
+     * symmetrically without stretched vertical spacing!
+     */
+    private void hookSquareWorkspaceCells(ClassLoader cl) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.CellLayout", cl, "onMeasure",
+                    int.class, int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                View clView = (View) param.thisObject;
+                                if (clView == null) return;
+                                Object parent = clView.getParent();
+                                if (parent == null || !"Workspace".equals(parent.getClass().getSimpleName())) {
+                                    return;
+                                }
+                                int countX = getIntFieldSafe(clView, "mCountX", -1);
+                                int countY = getIntFieldSafe(clView, "mCountY", -1);
+                                if (countX != 4 || countY != 6) return;
+
+                                int measW = View.MeasureSpec.getSize((Integer) param.args[0]);
+                                int measH = View.MeasureSpec.getSize((Integer) param.args[1]);
+                                if (measW <= 0 || measH <= 0) return;
+
+                                int padL = clView.getPaddingLeft();
+                                int padR = clView.getPaddingRight();
+                                int availW = measW - padL - padR;
+                                if (availW <= 0) return;
+
+                                int cellSize = availW / countX;
+                                int wantGridH = cellSize * countY;
+                                int excess = measH - wantGridH;
+                                if (excess > 40) {
+                                    // Balanced top breathing room below status bar, rest above lifted dock
+                                    int wantTop = Math.max((int) dp(clView, 16f), Math.round(excess * 0.24f));
+                                    int wantBot = excess - wantTop;
+                                    if (clView.getPaddingTop() != wantTop || clView.getPaddingBottom() != wantBot) {
+                                        clView.setPadding(padL, wantTop, padR, wantBot);
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log("feka-launcher-fx: skip hookSquareWorkspaceCells (" + t.getMessage() + ")");
+        }
     }
 
     /** Override Trebuchet's 4_by_5 GridOption into a genuine 4x6 grid with 5 hotseat dock icons */
@@ -1112,10 +1165,8 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 if (hotseat.getBackground() != null) {
                                     hotseat.setBackground(null);
                                 }
-                                if (hotseat.getPaddingLeft() != 0 || hotseat.getPaddingRight() != 0
-                                        || hotseat.getPaddingTop() != 0 || hotseat.getPaddingBottom() != 0) {
-                                    hotseat.setPadding(0, 0, 0, 0);
-                                }
+                                // IMPORTANT: preserve native bottom inset padding (71px / 26dp) so icons
+                                // don't drop down toward the gesture bar, then lift cleanly by HOTSEAT_LIFT_DP!
                                 hotseat.setElevation(0f);
                                 if (Build.VERSION.SDK_INT >= 31) {
                                     hotseat.setRenderEffect(null);
