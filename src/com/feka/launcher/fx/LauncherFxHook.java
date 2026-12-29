@@ -99,7 +99,21 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
     private static Bitmap sBlurredBackdrop = null;
     private static int sBackdropW = 0;
     private static int sBackdropH = 0;
-    private static final float BACKDROP_SCALE = 0.25f; // 1/4 scale => ~270x600 px (crisp frosted bokeh!)
+    private static Bitmap sDrawerBackdrop = null;
+    private static volatile boolean sDrawerCapturing = false;
+    private static int sDrawerScrimAlpha = 0;
+    private static final Paint DRAWER_IMG_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private static final Paint DRAWER_TINT_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint DRAWER_SHEEN_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint GLASS_INNER_RIM = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final RectF GLASS_INNER_RECT = new RectF();
+    private static final RectF SF_INNER_RECT = new RectF();
+    private static Shader sDrawerTintShader = null;
+    private static Shader sDrawerSheenShader = null;
+    private static Shader sGlassInnerRimShader = null;
+    private static int sCachedDrawerH = -1;
+    private static int sCachedDrawerW = -1;
+    private static final float BACKDROP_SCALE = 0.25f; // 1/4 scale => ~270x600 px (Balanced Crystal!)
 
     private static long lastScrollMs = 0L;
     private static int lastScrollX = 0;
@@ -124,6 +138,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         PREVIEW_GLOW.setStyle(Paint.Style.FILL);
         PREVIEW_RIM.setStyle(Paint.Style.STROKE);
         GLASS_RIM.setStyle(Paint.Style.STROKE);
+        GLASS_INNER_RIM.setStyle(Paint.Style.STROKE);
         SF_RIM.setStyle(Paint.Style.STROKE);
         SF_CLUSTER_BG.setStyle(Paint.Style.FILL);
         SF_CLUSTER_BG.setColor(0x2AE2F1F5);
@@ -146,7 +161,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.8.1: Native 2x2 Super Folders + Soft Light Sheen + 1:1 4x6 active");
+        XposedBridge.log("feka-launcher-fx v1.9.0: Liquid Specular Glass + Drawer Glass 120fps + Super Folder Fix active");
     }
 
     private static boolean shouldBeSuperFolder(Object folderIcon) {
@@ -300,45 +315,59 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 float rad = Math.min(dp(fi, 30f), Math.min(w, h) * 0.22f);
                                 SF_RECT.set(pad, pad, w - pad, h - pad);
 
-                                // 1. Muted deep ocean teal Soft Light Glass base
+                                // 1. Liquid Specular low-tint glass body (iOS 26 / HyperOS 4)
+                                SF_RECT.set(pad, pad, w - pad, h - pad);
                                 SF_FILL.setShader(new LinearGradient(
-                                        SF_RECT.left, SF_RECT.top, SF_RECT.left, SF_RECT.bottom,
-                                        new int[]{0xC41E3B4A, 0xCE081F2B, 0xDA05151E},
-                                        new float[]{0f, 0.55f, 1f},
+                                        SF_RECT.left, SF_RECT.top, SF_RECT.right, SF_RECT.bottom,
+                                        new int[]{0x5C193342, 0x6E071822, 0x7A05121B},
+                                        new float[]{0f, 0.52f, 1f},
                                         Shader.TileMode.CLAMP));
                                 canvas.drawRoundRect(SF_RECT, rad, rad, SF_FILL);
 
-                                // 2. Cloudy inner white frost glow along top & bottom edges
-                                SF_FROST.setShader(new LinearGradient(
-                                        SF_RECT.left, SF_RECT.top, SF_RECT.left, SF_RECT.bottom,
-                                        new int[]{0x2EFFFFFF, 0x05FFFFFF, 0x04FFFFFF, 0x24E2F1F5},
-                                        new float[]{0f, 0.26f, 0.74f, 1f},
+                                // 2. Diagonal top-left specular crescent (dynamic scroll sheen, 0% idle drain!)
+                                float shiftX = SF_RECT.width() * (0.14f + 0.28f * sScrollShift);
+                                float bloomR = Math.max(SF_RECT.width(), SF_RECT.height()) * 0.78f;
+                                SF_FROST.setShader(new RadialGradient(
+                                        SF_RECT.left + shiftX, SF_RECT.top + SF_RECT.height() * 0.06f,
+                                        bloomR,
+                                        new int[]{0x42FFFFFF, 0x0CFFFFFF, 0x00FFFFFF},
+                                        new float[]{0f, 0.42f, 1f},
                                         Shader.TileMode.CLAMP));
                                 canvas.drawRoundRect(SF_RECT, rad, rad, SF_FROST);
 
-                                // 3. Dynamic Soft Light sheen driven by Workspace scroll (0% idle drain!)
-                                float shiftX = SF_RECT.width() * (0.20f + 0.30f * sScrollShift);
-                                float bloomR = Math.max(SF_RECT.width(), SF_RECT.height()) * 0.72f;
+                                // 3. Soft bottom-right bounce bloom
                                 SF_FROST.setShader(new RadialGradient(
-                                        SF_RECT.left + shiftX, SF_RECT.top + SF_RECT.height() * 0.08f,
-                                        bloomR,
-                                        new int[]{0x28FFFFFF, 0x00FFFFFF},
+                                        SF_RECT.right - SF_RECT.width() * 0.14f,
+                                        SF_RECT.bottom - SF_RECT.height() * 0.06f,
+                                        bloomR * 0.72f,
+                                        new int[]{0x32DCECF2, 0x00DCECF2},
                                         new float[]{0f, 1f},
                                         Shader.TileMode.CLAMP));
                                 canvas.drawRoundRect(SF_RECT, rad, rad, SF_FROST);
 
-                                // 4. Delicate white specular rim shifted subtly with scroll sheen
-                                float rimShift = SF_RECT.width() * 0.22f * sScrollShift;
+                                // 4. Double Fresnel specular rim (inner soft refraction bevel + crisp outer edge)
+                                float rimShift = SF_RECT.width() * 0.20f * sScrollShift;
+                                float innerIn = pad + dp(fi, 1.8f);
+                                SF_INNER_RECT.set(innerIn, innerIn, w - innerIn, h - innerIn);
+                                SF_RIM.setStrokeWidth(dp(fi, 0.9f));
+                                SF_RIM.setShader(new LinearGradient(
+                                        SF_INNER_RECT.left + rimShift, SF_INNER_RECT.top,
+                                        SF_INNER_RECT.right + rimShift, SF_INNER_RECT.bottom,
+                                        new int[]{0x42FFFFFF, 0x08FFFFFF, 0x06FFFFFF, 0x32DCF2FA},
+                                        new float[]{0f, 0.36f, 0.68f, 1f},
+                                        Shader.TileMode.CLAMP));
+                                canvas.drawRoundRect(SF_INNER_RECT, Math.max(4f, rad - dp(fi, 1.8f)), Math.max(4f, rad - dp(fi, 1.8f)), SF_RIM);
+
                                 SF_RIM.setStrokeWidth(rimPx);
                                 SF_RIM.setShader(new LinearGradient(
                                         SF_RECT.left + rimShift, SF_RECT.top,
                                         SF_RECT.right + rimShift, SF_RECT.bottom,
-                                        new int[]{0x7AFFFFFF, 0x22FFFFFF, 0x1AFFFFFF, 0x5EE2F1F5},
-                                        new float[]{0f, 0.34f, 0.68f, 1f},
+                                        new int[]{0xCEFFFFFF, 0x26FFFFFF, 0x1CFFFFFF, 0xA4EAF8FF},
+                                        new float[]{0f, 0.32f, 0.68f, 1f},
                                         Shader.TileMode.CLAMP));
                                 canvas.drawRoundRect(SF_RECT, rad, rad, SF_RIM);
 
-                                // 5. HyperOS 4 inner 2x2 grid: 3 big direct-launch icons + 1 mini-cluster
+                                // 5. HyperOS 4 inner 2x2 grid: 3 big direct-launch icons + smart-centered mini-cluster
                                 List<?> items = getFolderItems(fi);
                                 if (items != null && !items.isEmpty()) {
                                     float innerPad = dp(fi, 16f);
@@ -358,21 +387,31 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                         drawCircularIcon(canvas, icon, cx, cy, bigR);
                                     }
 
-                                    // Slot 3 (bottom-right): frosted mini-cluster pill for remaining apps
+                                    // Slot 3 (bottom-right): frosted mini-cluster pill with smart vertical centering!
                                     float clCx = SF_RECT.left + innerPad + 1.5f * cellW;
                                     float clCy = SF_RECT.top + innerPad + 1.5f * cellH;
                                     canvas.drawCircle(clCx, clCy, bigR, SF_CLUSTER_BG);
 
-                                    if (items.size() > 3) {
+                                    int miniCount = Math.min(4, Math.max(0, items.size() - 3));
+                                    if (miniCount > 0) {
                                         float miniR = bigR * 0.34f;
                                         float off = bigR * 0.42f;
-                                        int maxMini = Math.min(7, items.size());
-                                        for (int m = 3; m < maxMini; m++) {
-                                            int mi = m - 3;
-                                            float mx = clCx + ((mi % 2 == 0) ? -off : off);
-                                            float my = clCy + ((mi < 2) ? -off : off);
-                                            Drawable miniIcon = getCachedItemIcon(ctx, items.get(m));
-                                            drawCircularIcon(canvas, miniIcon, mx, my, miniR);
+                                        if (miniCount == 1) {
+                                            drawCircularIcon(canvas, getCachedItemIcon(ctx, items.get(3)), clCx, clCy, miniR * 1.15f);
+                                        } else if (miniCount == 2) {
+                                            // Centered side-by-side (fixes awkward top-pinned 2-icon bug!)
+                                            drawCircularIcon(canvas, getCachedItemIcon(ctx, items.get(3)), clCx - off, clCy, miniR);
+                                            drawCircularIcon(canvas, getCachedItemIcon(ctx, items.get(4)), clCx + off, clCy, miniR);
+                                        } else if (miniCount == 3) {
+                                            drawCircularIcon(canvas, getCachedItemIcon(ctx, items.get(3)), clCx - off, clCy - off * 0.85f, miniR);
+                                            drawCircularIcon(canvas, getCachedItemIcon(ctx, items.get(4)), clCx + off, clCy - off * 0.85f, miniR);
+                                            drawCircularIcon(canvas, getCachedItemIcon(ctx, items.get(5)), clCx, clCy + off * 0.85f, miniR);
+                                        } else {
+                                            for (int mi = 0; mi < 4; mi++) {
+                                                float mx = clCx + ((mi % 2 == 0) ? -off : off);
+                                                float my = clCy + ((mi < 2) ? -off : off);
+                                                drawCircularIcon(canvas, getCachedItemIcon(ctx, items.get(3 + mi)), mx, my, miniR);
+                                            }
                                         }
                                     }
                                 }
@@ -685,9 +724,52 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         Canvas cc = new Canvas(comp);
         cc.drawColor(0xFF061B26);
         cc.drawBitmap(raw, 0f, 0f, null);
-        // Sweet-spot optical frosted acrylic blur (radius 6, 2 passes at 1/4 res => ~24px bokeh)
-        fastBoxBlur(comp, 6, 2);
+        // Balanced Crystal optical frosted acrylic blur (radius 5, 2 passes at 1/4 res)
+        fastBoxBlur(comp, 5, 2);
         return comp;
+    }
+
+    /** One-shot off-thread GPU PixelCopy capture for App Drawer Dark Liquid Glass (120fps!) */
+    private static void captureDrawerBackdrop(final View ref) {
+        if (sDrawerCapturing) return;
+        try {
+            if (Build.VERSION.SDK_INT < 26) return;
+            Window win = getWindowSafe(ref);
+            if (win == null) return;
+            View decor = win.getDecorView();
+            final int dw = decor.getWidth() > 0 ? decor.getWidth() : ref.getResources().getDisplayMetrics().widthPixels;
+            final int dh = decor.getHeight() > 0 ? decor.getHeight() : ref.getResources().getDisplayMetrics().heightPixels;
+            if (dw <= 0 || dh <= 0) return;
+            final int bw = Math.max(32, Math.round(dw * BACKDROP_SCALE));
+            final int bh = Math.max(32, Math.round(dh * BACKDROP_SCALE));
+
+            sDrawerCapturing = true;
+            final Bitmap gpu = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+            PixelCopy.request(win, new Rect(0, 0, dw, dh), gpu,
+                    new PixelCopy.OnPixelCopyFinishedListener() {
+                        @Override
+                        public void onPixelCopyFinished(int copyResult) {
+                            if (copyResult == PixelCopy.SUCCESS) {
+                                BLUR_EXEC.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            sDrawerBackdrop = compositeAndBlur(gpu);
+                                            ref.postInvalidate();
+                                        } catch (Throwable ignored) {
+                                        } finally {
+                                            sDrawerCapturing = false;
+                                        }
+                                    }
+                                });
+                            } else {
+                                sDrawerCapturing = false;
+                            }
+                        }
+                    }, new Handler(Looper.getMainLooper()));
+        } catch (Throwable ignored) {
+            sDrawerCapturing = false;
+        }
     }
 
     /** Capture 1/4-scale window snapshot via GPU PixelCopy & blur off the UI thread (zero scroll/tap jank!) */
@@ -837,46 +919,53 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
             canvas.drawColor(0xFF061A24);
         }
 
-        // Rebuild cached shaders ONLY when folder dimensions change (0 allocs per 120Hz frame!)
+        // Rebuild cached Liquid Specular shaders ONLY when folder dimensions change (0 allocs per 120Hz frame!)
         if (sCachedGlassW != w || sCachedGlassH != h || sGlassFillShader == null) {
             sCachedGlassW = w;
             sCachedGlassH = h;
-            float rad = Math.max(w, h) * 0.62f;
+            float rad = Math.max(w, h) * 0.78f;
+            // Low-tint Liquid Specular glass body (bokeh colors shine vividly behind!)
             sGlassFillShader = new LinearGradient(
-                    0f, 0f, 0f, h,
-                    0x461E3E4E, 0x5A061A24, Shader.TileMode.CLAMP);
+                    0f, 0f, w * 0.3f, h,
+                    new int[]{0x32193342, 0x3E071822, 0x4605121B},
+                    new float[]{0f, 0.52f, 1f},
+                    Shader.TileMode.CLAMP);
             sGlassFrostLinShader = new LinearGradient(
                     0f, 0f, 0f, h,
-                    new int[]{0x30FFFFFF, 0x05FFFFFF, 0x04FFFFFF, 0x26E2F1F5},
+                    new int[]{0x28FFFFFF, 0x03FFFFFF, 0x02FFFFFF, 0x20E2F1F5},
                     new float[]{0f, 0.24f, 0.74f, 1f},
                     Shader.TileMode.CLAMP);
             sGlassFrostBotShader = new RadialGradient(
-                    w * 0.5f, h * 0.98f, rad,
-                    new int[]{0x28DCECF2, 0x00DCECF2},
+                    w * 0.86f, h * 0.94f, rad * 0.72f,
+                    new int[]{0x34DCECF2, 0x00DCECF2},
                     new float[]{0f, 1f},
                     Shader.TileMode.CLAMP);
             sGlassFrostTopShader = new RadialGradient(
-                    w * 0.14f, h * 0.08f, rad * 0.72f,
-                    new int[]{0x20FFFFFF, 0x00FFFFFF},
-                    new float[]{0f, 1f},
+                    w * 0.14f, h * 0.06f, rad * 0.80f,
+                    new int[]{0x42FFFFFF, 0x0CFFFFFF, 0x00FFFFFF},
+                    new float[]{0f, 0.42f, 1f},
+                    Shader.TileMode.CLAMP);
+            sGlassInnerRimShader = new LinearGradient(
+                    inset, inset, w - inset, h - inset,
+                    new int[]{0x42FFFFFF, 0x08FFFFFF, 0x06FFFFFF, 0x32DCF2FA},
+                    new float[]{0f, 0.36f, 0.68f, 1f},
                     Shader.TileMode.CLAMP);
             sGlassRimShader = new LinearGradient(
                     GLASS_RECT.left, GLASS_RECT.top, GLASS_RECT.right, GLASS_RECT.bottom,
-                    new int[]{0x7AFFFFFF, 0x24FFFFFF, 0x1CFFFFFF, 0x62E2F1F5},
-                    new float[]{0f, 0.34f, 0.68f, 1f},
+                    new int[]{0xCEFFFFFF, 0x26FFFFFF, 0x1CFFFFFF, 0xA4EAF8FF},
+                    new float[]{0f, 0.32f, 0.68f, 1f},
                     Shader.TileMode.CLAMP);
         }
 
-        // 2. Light translucent Rustify deep-teal frost tint (~27-35% opacity so blurred
-        //    icons & colorful bokeh shine clearly and unmistakably through the glass!)
+        // 2. Low-tint Liquid Specular body
         GLASS_FILL.setShader(sGlassFillShader);
         canvas.drawRect(0f, 0f, w, h, GLASS_FILL);
 
-        // 3. Cloudy inner white frost glow along top & bottom edges (matches < | > pill ref!)
+        // 3. Soft inner white frost sheen along top & bottom edges
         GLASS_FROST.setShader(sGlassFrostLinShader);
         canvas.drawRect(0f, 0f, w, h, GLASS_FROST);
 
-        // 4. Soft radial specular frost blooms (top-left + bottom-center)
+        // 4. Diagonal top-left specular crescent + bottom-right bounce bloom
         GLASS_FROST.setShader(sGlassFrostBotShader);
         canvas.drawRect(0f, 0f, w, h, GLASS_FROST);
 
@@ -885,7 +974,15 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
 
         canvas.restoreToCount(save);
 
-        // 5. Delicate translucent white specular rim hugging the glass edge (morphs cleanly!)
+        // 5. Double Fresnel specular rim (soft inner refraction bevel + sharp crisp outer edge)
+        if (!hasClip) {
+            float innerIn = inset + dp(folder, 1.8f);
+            GLASS_INNER_RECT.set(innerIn, innerIn, w - innerIn, h - innerIn);
+            GLASS_INNER_RIM.setStrokeWidth(dp(folder, 0.9f));
+            GLASS_INNER_RIM.setShader(sGlassInnerRimShader);
+            canvas.drawRoundRect(GLASS_INNER_RECT, Math.max(4f, radius - dp(folder, 1.8f)), Math.max(4f, radius - dp(folder, 1.8f)), GLASS_INNER_RIM);
+        }
+
         GLASS_RIM.setStrokeWidth(hasClip ? rimPx * 1.4f : rimPx);
         GLASS_RIM.setShader(sGlassRimShader);
         if (hasClip) {
@@ -1081,7 +1178,15 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 Path clipPath = null;
                                 Object cpObj = XposedHelpers.getObjectField(folder, "mClipPath");
                                 if (cpObj instanceof Path) {
-                                    clipPath = (Path) cpObj;
+                                    // Avoid mismatched tiny top-left corner clip when closing a 2x2 Super Folder!
+                                    Object iconObj = XposedHelpers.getObjectField(folder, "mFolderIcon");
+                                    boolean isClosing = false;
+                                    try {
+                                        isClosing = (Boolean) XposedHelpers.getObjectField(folder, "mIsAnimatingClosed");
+                                    } catch (Throwable ignored) {}
+                                    if (!(isClosing && iconObj != null && isSuperFolderIcon(iconObj))) {
+                                        clipPath = (Path) cpObj;
+                                    }
                                 }
 
                                 drawFolderLiquidGlass(folder, canvas, clipPath);
@@ -1188,6 +1293,10 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 if (folder instanceof ViewGroup) {
                                     resetChildren((ViewGroup) folder, 0);
                                 }
+                                try {
+                                    Object iconObj = XposedHelpers.getObjectField(folder, "mFolderIcon");
+                                    if (iconObj instanceof View) ((View) iconObj).invalidate();
+                                } catch (Throwable ignored) {}
                                 resetBackgroundViews(folder);
                             } catch (Throwable ignored) {}
                         }
@@ -1311,7 +1420,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         }
     }
 
-    /** Completely eliminate App Drawer all_apps_blur & misplaced dock-icon glow halos */
+    /** App Drawer Dark Liquid Glass (~62% tint) at locked 120fps via one-shot off-thread PixelCopy! */
     private void hookAllAppsNoBlurGlow(ClassLoader cl) {
         try {
             XposedHelpers.findAndHookMethod(
@@ -1325,6 +1434,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                     });
         } catch (Throwable ignored) {}
 
+        // Make bottom sheet / container transparent so our cached 120fps Liquid Glass ScrimView shines through!
         try {
             XposedHelpers.findAndHookMethod(
                     "com.android.launcher3.allapps.ActivityAllAppsContainerView", cl,
@@ -1332,7 +1442,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            param.setResult(DRAWER_BG_COLOR);
+                            param.setResult(0x00000000);
                         }
                     });
         } catch (Throwable ignored) {}
@@ -1344,7 +1454,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            param.setResult(DRAWER_BG_COLOR);
+                            param.setResult(0x00000000);
                         }
                     });
         } catch (Throwable ignored) {}
@@ -1361,7 +1471,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 if (res instanceof Integer) {
                                     int a = Color.alpha((Integer) res);
                                     if (a > 0) {
-                                        param.setResult((a << 24) | DRAWER_BG_RGB);
+                                        param.setResult((Math.min(180, a) << 24) | 0x05141E);
                                     }
                                 }
                             } catch (Throwable ignored) {}
@@ -1379,10 +1489,10 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                             try {
                                 Object v = param.thisObject;
                                 if (v == null) return;
-                                setIntFieldSafe(v, "mBottomSheetBackgroundColorBlurFallback", DRAWER_BG_COLOR);
-                                setIntFieldSafe(v, "mBottomSheetBackgroundColorOverBlur", DRAWER_BG_COLOR);
-                                setIntFieldSafe(v, "mBottomSheetBackgroundColorLegacy", DRAWER_BG_COLOR);
-                                setIntFieldSafe(v, "mScrimColor", DRAWER_BG_COLOR);
+                                setIntFieldSafe(v, "mBottomSheetBackgroundColorBlurFallback", 0x00000000);
+                                setIntFieldSafe(v, "mBottomSheetBackgroundColorOverBlur", 0x00000000);
+                                setIntFieldSafe(v, "mBottomSheetBackgroundColorLegacy", 0x00000000);
+                                setIntFieldSafe(v, "mScrimColor", 0x00000000);
                             } catch (Throwable ignored) {}
                         }
                     });
@@ -1403,7 +1513,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                     });
         } catch (Throwable ignored) {}
 
-        // Tint non-transparent ScrimView states to clean Rustify ocean teal so zero bright icons bleed
+        // Capture one-shot home snapshot on transition from Home (alpha < 12) -> Drawer opening (alpha >= 12)
         try {
             XposedHelpers.findAndHookMethod(
                     "com.android.launcher3.views.ScrimView", cl,
@@ -1414,11 +1524,77 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                             try {
                                 int col = (Integer) param.args[0];
                                 int a = Color.alpha(col);
-                                if (a >= 12) {
-                                    // Opaque once drawer settles => cuts GPU overdraw in half on 120Hz scroll!
-                                    int newA = a >= 180 ? 255 : Math.min(255, Math.round(a * 1.25f));
-                                    param.args[0] = (newA << 24) | DRAWER_BG_RGB;
+                                int prevA = sDrawerScrimAlpha;
+                                sDrawerScrimAlpha = a;
+
+                                if (a >= 12 && prevA < 12) {
+                                    // Fresh one-shot off-thread capture of Home right as drawer begins pulling up!
+                                    captureDrawerBackdrop((View) param.thisObject);
+                                } else if (a == 0 && prevA > 0) {
+                                    sDrawerCapturing = false;
                                 }
+
+                                // Make native ScrimView solid background transparent when our Liquid Glass bitmap draws
+                                if (a >= 12 && sDrawerBackdrop != null && !sDrawerBackdrop.isRecycled()) {
+                                    param.args[0] = 0x00000000;
+                                } else if (a >= 12) {
+                                    int fallbackA = Math.min(205, Math.round(a * 0.85f));
+                                    param.args[0] = (fallbackA << 24) | 0x05141E;
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable ignored) {}
+
+        // Draw cached one-shot blurred Liquid Specular glass backdrop strictly when drawer is open (1 GPU blit!)
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.views.ScrimView", cl,
+                    "onDraw", Canvas.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                int a = sDrawerScrimAlpha;
+                                if (a < 12) return;
+                                Bitmap bd = sDrawerBackdrop;
+                                if (bd == null || bd.isRecycled()) return;
+                                View sv = (View) param.thisObject;
+                                Canvas canvas = (Canvas) param.args[0];
+                                int w = sv.getWidth();
+                                int h = sv.getHeight();
+                                if (w <= 0 || h <= 0) return;
+
+                                float frac = Math.min(1f, a / 200f);
+                                int drawA = Math.round(255f * frac);
+
+                                if (sCachedDrawerW != w || sCachedDrawerH != h || sDrawerTintShader == null) {
+                                    sCachedDrawerW = w;
+                                    sCachedDrawerH = h;
+                                    sDrawerTintShader = new LinearGradient(
+                                            0f, 0f, w * 0.25f, h,
+                                            new int[]{0x9C061520, 0xA8040F17, 0xB4030C12},
+                                            new float[]{0f, 0.52f, 1f},
+                                            Shader.TileMode.CLAMP);
+                                    sDrawerSheenShader = new RadialGradient(
+                                            w * 0.16f, h * 0.04f, Math.max(w, h) * 0.65f,
+                                            new int[]{0x28FFFFFF, 0x06FFFFFF, 0x00FFFFFF},
+                                            new float[]{0f, 0.45f, 1f},
+                                            Shader.TileMode.CLAMP);
+                                }
+
+                                SRC_RECT.set(0, 0, bd.getWidth(), bd.getHeight());
+                                DST_RECT.set(0f, 0f, w, h);
+                                DRAWER_IMG_PAINT.setAlpha(drawA);
+                                canvas.drawBitmap(bd, SRC_RECT, DST_RECT, DRAWER_IMG_PAINT);
+
+                                DRAWER_TINT_PAINT.setShader(sDrawerTintShader);
+                                DRAWER_TINT_PAINT.setAlpha(drawA);
+                                canvas.drawRect(0f, 0f, w, h, DRAWER_TINT_PAINT);
+
+                                DRAWER_SHEEN_PAINT.setShader(sDrawerSheenShader);
+                                DRAWER_SHEEN_PAINT.setAlpha(drawA);
+                                canvas.drawRect(0f, 0f, w, h, DRAWER_SHEEN_PAINT);
                             } catch (Throwable ignored) {}
                         }
                     });
