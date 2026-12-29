@@ -56,8 +56,9 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
     private static final DecelerateInterpolator PRESS_INTERP = new DecelerateInterpolator(1.6f);
     private static final OvershootInterpolator SPRING_INTERP = new OvershootInterpolator(2.3f);
     private static final OvershootInterpolator ITEM_INTERP = new OvershootInterpolator(1.6f);
-    private static final Interpolator FOLDER_OPEN_INTERP = new PathInterpolator(0.18f, 1.0f, 0.30f, 1.0f);
-    private static final Interpolator FOLDER_CLOSE_INTERP = new PathInterpolator(0.32f, 0.0f, 0.14f, 1.0f);
+    private static final Interpolator FOLDER_OPEN_INTERP = new PathInterpolator(0.16f, 1.0f, 0.28f, 1.0f);
+    private static final Interpolator FOLDER_CLOSE_INTERP = new PathInterpolator(0.32f, 0.0f, 0.16f, 1.0f);
+    private static final float HOTSEAT_LIFT_DP = 26f;
 
     private static final Paint PREVIEW_BASE = new Paint(Paint.ANTI_ALIAS_FLAG);
     private static final Paint PREVIEW_GLOW = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -102,7 +103,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.6.1: 4x6 Grid + 5-Icon Dock + Real GPU Optical Frost Glass active");
+        XposedBridge.log("feka-launcher-fx v1.6.2: Clean Raised 5-Dock + Silky Slow Folder Open + GPU Frost Glass active");
     }
 
     /** Override Trebuchet's 4_by_5 GridOption into a genuine 4x6 grid with 5 hotseat dock icons */
@@ -263,7 +264,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                 v.setAlpha(1.0f);
                 v.setScaleX(1.0f);
                 v.setScaleY(1.0f);
-                v.setTranslationY(id.equals("hotseat") ? -dp(ref, 14f) : 0f);
+                v.setTranslationY(id.equals("hotseat") ? -dp(ref, HOTSEAT_LIFT_DP) : 0f);
             }
         } catch (Throwable ignored) {}
     }
@@ -882,11 +883,17 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                             try {
                                 boolean isOpening = (Boolean) param.args[0];
                                 Object res = param.getResult();
-                                if (!isOpening && res instanceof android.animation.AnimatorSet) {
+                                if (res instanceof android.animation.AnimatorSet) {
                                     android.animation.AnimatorSet set = (android.animation.AnimatorSet) res;
                                     for (android.animation.Animator child : set.getChildAnimations()) {
-                                        if (child != null && child.getDuration() > 0) {
-                                            long scaled = Math.min(340L, Math.round(child.getDuration() * 1.45f));
+                                        if (child == null || child.getDuration() <= 0) continue;
+                                        if (isOpening) {
+                                            // Luxurious silky 120Hz open (no rushed snap!)
+                                            long scaled = Math.max(360L, Math.min(440L, Math.round(child.getDuration() * 2.3f)));
+                                            child.setDuration(scaled);
+                                        } else {
+                                            // Smooth buttery glide back into the exact bubble
+                                            long scaled = Math.max(280L, Math.min(400L, Math.round(child.getDuration() * 1.8f)));
                                             child.setDuration(scaled);
                                         }
                                     }
@@ -918,8 +925,8 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                         .translationY(0f)
                         .scaleX(1f)
                         .scaleY(1f)
-                        .setStartDelay(Math.min(120, idx * 13L))
-                        .setDuration(220)
+                        .setStartDelay(Math.min(200, idx * 24L))
+                        .setDuration(340)
                         .setInterpolator(ITEM_INTERP)
                         .withLayer()
                         .start();
@@ -1090,6 +1097,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
+    /** Clean transparent floating dock (no glass box), lifted comfortably above the gesture bar */
     private void hookHotseatLiquidGlass(ClassLoader cl) {
         try {
             XposedHelpers.findAndHookMethod(
@@ -1101,23 +1109,18 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                             try {
                                 View hotseat = (View) param.thisObject;
                                 if (hotseat == null) return;
-                                if (!(hotseat.getBackground() instanceof LiquidGlassDrawable)) {
-                                    int padH = (int) dp(hotseat, 8f);
-                                    int padV = (int) dp(hotseat, 6f);
-                                    hotseat.setBackground(new LiquidGlassDrawable(
-                                            dp(hotseat, 32f),
-                                            dp(hotseat, 1.15f),
-                                            0x99243A47,
-                                            0xA6091B24
-                                    ));
-                                    hotseat.setPadding(padH, padV, padH, padV);
+                                if (hotseat.getBackground() != null) {
+                                    hotseat.setBackground(null);
                                 }
-                                // Keep elevation at 0 so the dock pill never floats above App Drawer or Folder!
+                                if (hotseat.getPaddingLeft() != 0 || hotseat.getPaddingRight() != 0
+                                        || hotseat.getPaddingTop() != 0 || hotseat.getPaddingBottom() != 0) {
+                                    hotseat.setPadding(0, 0, 0, 0);
+                                }
                                 hotseat.setElevation(0f);
                                 if (Build.VERSION.SDK_INT >= 31) {
                                     hotseat.setRenderEffect(null);
                                 }
-                                hotseat.setTranslationY(-dp(hotseat, 14f));
+                                hotseat.setTranslationY(-dp(hotseat, HOTSEAT_LIFT_DP));
                                 ViewGroup.LayoutParams lp = hotseat.getLayoutParams();
                                 if (lp instanceof ViewGroup.MarginLayoutParams) {
                                     ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
