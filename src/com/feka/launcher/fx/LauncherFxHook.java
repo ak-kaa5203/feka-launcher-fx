@@ -1,21 +1,19 @@
 package com.feka.launcher.fx;
 
-import android.app.Activity;
-import android.content.Context;
-import android.content.ContextWrapper;
 import android.graphics.Canvas;
+import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.PixelFormat;
 import android.graphics.RadialGradient;
-import android.graphics.RenderEffect;
+import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Shader;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
-import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 
@@ -26,27 +24,31 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * v1.4: Real compositor wallpaper blur behind Liquid Glass + centered opened Folder
- *       + blurred Workspace & Hotseat depth parallax + lifted floating dock pill
- *       + brighter Deep Sea Liquid Glass folder bubbles + 120Hz jiggle physics.
+ * v1.5: Matches user's exact Rustify + frosted Liquid Glass pill references:
+ *   - Soft frosted deep-teal glass fill + cloudy inner frost glow + delicate white specular rim
+ *   - ZERO blur on Workspace/Hotseat/Wallpaper (fixes App Drawer glow leak bug!)
+ *   - Silky 120Hz folder open & close animation (zero translation jump/snap!)
+ *   - Bouncy Fluid icon/folder touch jiggle & subtle scroll tilt
  */
 public class LauncherFxHook implements IXposedHookLoadPackage {
 
     private static final String TARGET_PKG = "com.android.launcher3";
     private static final DecelerateInterpolator PRESS_INTERP = new DecelerateInterpolator(1.6f);
-    private static final OvershootInterpolator SPRING_INTERP = new OvershootInterpolator(2.5f);
-    private static final OvershootInterpolator FOLDER_INTERP = new OvershootInterpolator(1.7f);
-    private static final OvershootInterpolator ITEM_INTERP = new OvershootInterpolator(2.1f);
-    private static final DecelerateInterpolator DEPTH_INTERP = new DecelerateInterpolator(2.0f);
+    private static final OvershootInterpolator SPRING_INTERP = new OvershootInterpolator(2.3f);
+    private static final OvershootInterpolator FOLDER_OPEN_INTERP = new OvershootInterpolator(1.45f);
+    private static final DecelerateInterpolator FOLDER_CLOSE_INTERP = new DecelerateInterpolator(2.0f);
+    private static final OvershootInterpolator ITEM_INTERP = new OvershootInterpolator(1.9f);
 
-    private static final Paint PREVIEW_FILL = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint PREVIEW_BASE = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint PREVIEW_GLOW = new Paint(Paint.ANTI_ALIAS_FLAG);
     private static final Paint PREVIEW_RIM = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private static long lastScrollMs = 0L;
     private static int lastScrollX = 0;
 
     static {
-        PREVIEW_FILL.setStyle(Paint.Style.FILL);
+        PREVIEW_BASE.setStyle(Paint.Style.FILL);
+        PREVIEW_GLOW.setStyle(Paint.Style.FILL);
         PREVIEW_RIM.setStyle(Paint.Style.STROKE);
     }
 
@@ -57,27 +59,17 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookTouchJiggle("com.android.launcher3.BubbleTextView", lpparam.classLoader);
         hookTouchJiggle("com.android.launcher3.folder.FolderIcon", lpparam.classLoader);
         hookPreviewBackgroundGlass(lpparam.classLoader);
-        hookFolderOpenParallax(lpparam.classLoader);
-        hookFolderCloseParallax(lpparam.classLoader);
+        hookFolderOpen(lpparam.classLoader);
+        hookFolderClose(lpparam.classLoader);
         hookHotseatLiquidGlass(lpparam.classLoader);
         hookWorkspaceScroll(lpparam.classLoader);
+        hookAllAppsReset(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.4: Real Blur + Centered Liquid Glass active");
+        XposedBridge.log("feka-launcher-fx v1.5: Rustify Liquid Glass + Smooth Close active");
     }
 
     private static float dp(View v, float value) {
         return value * v.getResources().getDisplayMetrics().density;
-    }
-
-    private static GradientDrawable makeLiquidGlass(View v, float radiusDp, boolean isDock) {
-        // Slightly more translucent so the blurred Deep Sea wallpaper glows right through!
-        int[] colors = isDock
-                ? new int[]{0x9E0B3054, 0x8A04182D, 0x9E072440}
-                : new int[]{0xB00C3459, 0x9C05182E, 0xB0082542};
-        GradientDrawable gd = new GradientDrawable(GradientDrawable.Orientation.TL_BR, colors);
-        gd.setCornerRadius(dp(v, radiusDp));
-        gd.setStroke(Math.max(2, (int) dp(v, isDock ? 1.4f : 1.6f)), isDock ? 0x8090E0EF : 0x99BAE6FD);
-        return gd;
     }
 
     private static View findByIdName(View from, String idName) {
@@ -90,72 +82,92 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         return null;
     }
 
-    private static Window findWindow(View v) {
+    /** Clean reset — guarantees NO stray blur or alpha leak into Home or App Drawer */
+    private static void resetBackgroundViews(View ref) {
         try {
-            Context ctx = v.getContext();
-            while (ctx instanceof ContextWrapper) {
-                if (ctx instanceof Activity) return ((Activity) ctx).getWindow();
-                ctx = ((ContextWrapper) ctx).getBaseContext();
-            }
-        } catch (Throwable ignored) {}
-        return null;
-    }
-
-    private static void setWallpaperBlur(View ref, int radiusPx) {
-        try {
-            if (Build.VERSION.SDK_INT < 31) return;
-            Window w = findWindow(ref);
-            if (w == null) return;
-            if (radiusPx > 0) {
-                w.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                WindowManager.LayoutParams attrs = w.getAttributes();
-                attrs.setBlurBehindRadius(radiusPx);
-                w.setAttributes(attrs);
-            } else {
-                w.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                WindowManager.LayoutParams attrs = w.getAttributes();
-                attrs.setBlurBehindRadius(0);
-                w.setAttributes(attrs);
+            for (String id : new String[]{"workspace", "hotseat"}) {
+                View v = findByIdName(ref, id);
+                if (v == null) continue;
+                v.animate().cancel();
+                if (Build.VERSION.SDK_INT >= 31) v.setRenderEffect(null);
+                v.setAlpha(1.0f);
+                v.setScaleX(1.0f);
+                v.setScaleY(1.0f);
+                v.setTranslationY(id.equals("hotseat") ? -dp(ref, 14f) : 0f);
             }
         } catch (Throwable ignored) {}
     }
 
-    private static void restoreBehindFolder(View ref) {
-        try {
-            setWallpaperBlur(ref, 0);
+    /**
+     * Custom frosted Liquid Glass drawable matching user's reference pill:
+     * muted deep-teal translucent body + cloudy inner white frost sheen + delicate specular edge rim.
+     */
+    private static final class LiquidGlassDrawable extends Drawable {
+        private final float radiusPx;
+        private final float rimPx;
+        private final int topColor;
+        private final int botColor;
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint frostPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
 
-            View ws = findByIdName(ref, "workspace");
-            if (ws != null) {
-                ws.animate().cancel();
-                if (Build.VERSION.SDK_INT >= 31) ws.setRenderEffect(null);
-                ws.animate()
-                        .scaleX(1.0f)
-                        .scaleY(1.0f)
-                        .alpha(1.0f)
-                        .translationY(0f)
-                        .setDuration(260)
-                        .setInterpolator(FOLDER_INTERP)
-                        .withLayer()
-                        .start();
-            }
+        LiquidGlassDrawable(float radiusPx, float rimPx, int topColor, int botColor) {
+            this.radiusPx = radiusPx;
+            this.rimPx = rimPx;
+            this.topColor = topColor;
+            this.botColor = botColor;
+            rimPaint.setStyle(Paint.Style.STROKE);
+            rimPaint.setStrokeWidth(rimPx);
+        }
 
-            View hs = findByIdName(ref, "hotseat");
-            if (hs != null) {
-                hs.animate().cancel();
-                if (Build.VERSION.SDK_INT >= 31) hs.setRenderEffect(null);
-                hs.animate()
-                        .scaleX(1.0f)
-                        .scaleY(1.0f)
-                        .alpha(1.0f)
-                        .setDuration(260)
-                        .setInterpolator(FOLDER_INTERP)
-                        .withLayer()
-                        .start();
-            }
-        } catch (Throwable ignored) {}
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.isEmpty()) return;
+            float inset = rimPx * 0.5f;
+            rect.set(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset);
+            float r = Math.min(radiusPx, Math.min(rect.width(), rect.height()) * 0.5f);
+
+            // 1. Muted deep-teal translucent glass base
+            fillPaint.setShader(new LinearGradient(
+                    rect.left, rect.top, rect.left, rect.bottom,
+                    topColor, botColor, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(rect, r, r, fillPaint);
+
+            // 2. Cloudy inner frosted white sheen at top-left & bottom-right (matches pill ref!)
+            frostPaint.setShader(new LinearGradient(
+                    rect.left, rect.top, rect.left, rect.bottom,
+                    new int[]{0x2EFFFFFF, 0x06FFFFFF, 0x04FFFFFF, 0x26E2F1F5},
+                    new float[]{0f, 0.28f, 0.72f, 1f},
+                    Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(rect, r, r, frostPaint);
+
+            // 3. Soft radial specular bloom at bottom-center / top-center edge
+            float cx = rect.centerX();
+            float rad = Math.max(rect.width(), rect.height()) * 0.62f;
+            frostPaint.setShader(new RadialGradient(
+                    cx, rect.bottom, rad,
+                    new int[]{0x24DCECF2, 0x00DCECF2},
+                    new float[]{0f, 1f},
+                    Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(rect, r, r, frostPaint);
+
+            // 4. Delicate white specular rim (stronger top-left & bottom, gentle sides)
+            rimPaint.setShader(new LinearGradient(
+                    rect.left, rect.top, rect.right, rect.bottom,
+                    new int[]{0x66FFFFFF, 0x1EFFFFFF, 0x18FFFFFF, 0x55DCECF2},
+                    new float[]{0f, 0.35f, 0.68f, 1f},
+                    Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(rect, r, r, rimPaint);
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
-    /** Crisp Deep Sea Liquid Glass bubble + Fresnel cyan rim on closed folders */
+    /** Closed folder bubbles matching the circular frosted glass home button reference */
     private void hookPreviewBackgroundGlass(ClassLoader cl) {
         try {
             XposedHelpers.findAndHookMethod(
@@ -178,20 +190,26 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 float cx = baseX + previewSize * 0.5f;
                                 float cy = baseY + previewSize * 0.5f;
 
-                                // Luminous Deep Sea Liquid Glass sphere fill
-                                PREVIEW_FILL.setShader(new RadialGradient(
-                                        cx - r * 0.28f, cy - r * 0.30f, r * 1.3f,
-                                        new int[]{0xB8185B8E, 0xCC072440, 0xDC041426},
-                                        new float[]{0f, 0.55f, 1f},
-                                        Shader.TileMode.CLAMP));
-                                canvas.drawCircle(cx, cy, r, PREVIEW_FILL);
+                                // Soft frosted slate-teal translucent base
+                                PREVIEW_BASE.setShader(new LinearGradient(
+                                        cx, cy - r, cx, cy + r,
+                                        0x99263946, 0xAA0C1E28, Shader.TileMode.CLAMP));
+                                canvas.drawCircle(cx, cy, r, PREVIEW_BASE);
 
-                                // Bright Fresnel cyan/ice rim
-                                PREVIEW_RIM.setStrokeWidth(Math.max(3.0f, r * 0.048f));
+                                // Inner cloudy white frost sheen near bottom & top (like home pill ref!)
+                                PREVIEW_GLOW.setShader(new RadialGradient(
+                                        cx, cy + r * 0.62f, r * 0.95f,
+                                        new int[]{0x38E6F2F6, 0x00E6F2F6},
+                                        new float[]{0f, 1f},
+                                        Shader.TileMode.CLAMP));
+                                canvas.drawCircle(cx, cy, r, PREVIEW_GLOW);
+
+                                // Delicate white specular rim
+                                PREVIEW_RIM.setStrokeWidth(Math.max(2.2f, r * 0.036f));
                                 PREVIEW_RIM.setShader(new LinearGradient(
                                         cx - r, cy - r, cx + r, cy + r,
-                                        new int[]{0xCCBAE6FD, 0x5538BDF8, 0x9990E0EF},
-                                        new float[]{0f, 0.5f, 1f},
+                                        new int[]{0x66FFFFFF, 0x1EFFFFFF, 0x1AFFFFFF, 0x52E2F1F5},
+                                        new float[]{0f, 0.36f, 0.68f, 1f},
                                         Shader.TileMode.CLAMP));
                                 canvas.drawCircle(cx, cy, r - PREVIEW_RIM.getStrokeWidth() * 0.5f, PREVIEW_RIM);
 
@@ -222,10 +240,10 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                     float norm = Math.max(-1f, Math.min(1f, (ev.getX() - half) / half));
                                     v.animate().cancel();
                                     v.animate()
-                                            .scaleX(0.88f)
-                                            .scaleY(0.88f)
-                                            .rotation(norm * 2.8f)
-                                            .setDuration(75)
+                                            .scaleX(0.89f)
+                                            .scaleY(0.89f)
+                                            .rotation(norm * 2.5f)
+                                            .setDuration(70)
                                             .setInterpolator(PRESS_INTERP)
                                             .withLayer()
                                             .start();
@@ -236,7 +254,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                             .scaleX(1.0f)
                                             .scaleY(1.0f)
                                             .rotation(0f)
-                                            .setDuration(340)
+                                            .setDuration(320)
                                             .setInterpolator(SPRING_INTERP)
                                             .withLayer()
                                             .start();
@@ -249,7 +267,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         }
     }
 
-    private void hookFolderOpenParallax(ClassLoader cl) {
+    private void hookFolderOpen(ClassLoader cl) {
         try {
             XposedHelpers.findAndHookMethod(
                     "com.android.launcher3.folder.Folder", cl, "animateOpen",
@@ -260,82 +278,47 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 final View folder = (View) param.thisObject;
                                 if (folder == null) return;
 
-                                GradientDrawable glass = makeLiquidGlass(folder, 30f, false);
+                                // Always ensure NO stray blur on Workspace or Hotseat!
+                                resetBackgroundViews(folder);
+
+                                // Subtle deep-teal frosted glass panel (matches Rustify + pill ref!)
+                                Drawable glass = new LiquidGlassDrawable(
+                                        dp(folder, 28f),
+                                        dp(folder, 1.2f),
+                                        0xD41B3544, // frosted deep slate-teal top
+                                        0xDC081B25  // abyssal deep sea bottom
+                                );
                                 try {
                                     XposedHelpers.setObjectField(folder, "mBackground", glass);
                                 } catch (Throwable ignored) {}
                                 folder.setBackground(glass);
-                                folder.setElevation(dp(folder, 20f));
+                                folder.setElevation(dp(folder, 16f));
                                 folder.setClipToOutline(true);
                                 folder.invalidate();
 
-                                // Real compositor wallpaper blur behind the Liquid Glass folder!
-                                setWallpaperBlur(folder, 64);
+                                // Subtle clean fluid pop (NO forced translation jump -> silky exit!)
+                                folder.animate().cancel();
+                                folder.setTranslationX(0f);
+                                folder.setTranslationY(0f);
+                                folder.setRotation(0f);
+                                folder.setAlpha(0.85f);
+                                folder.setScaleX(0.90f);
+                                folder.setScaleY(0.90f);
+                                folder.animate()
+                                        .alpha(1.0f)
+                                        .scaleX(1.0f)
+                                        .scaleY(1.0f)
+                                        .setDuration(260)
+                                        .setInterpolator(FOLDER_OPEN_INTERP)
+                                        .start();
 
-                                // Blur + depth push-back on Workspace behind folder
-                                View ws = findByIdName(folder, "workspace");
-                                if (ws != null) {
-                                    ws.animate().cancel();
-                                    if (Build.VERSION.SDK_INT >= 31) {
-                                        ws.setRenderEffect(RenderEffect.createBlurEffect(
-                                                26f, 26f, Shader.TileMode.DECAL));
-                                    }
-                                    ws.animate()
-                                            .scaleX(0.90f)
-                                            .scaleY(0.90f)
-                                            .alpha(0.32f)
-                                            .translationY(0f)
-                                            .setDuration(240)
-                                            .setInterpolator(DEPTH_INTERP)
-                                            .withLayer()
-                                            .start();
-                                }
-
-                                // Also blur + dim Hotseat dock behind open folder so whole scene feels cohesive
-                                View hs = findByIdName(folder, "hotseat");
-                                if (hs != null) {
-                                    hs.animate().cancel();
-                                    if (Build.VERSION.SDK_INT >= 31) {
-                                        hs.setRenderEffect(RenderEffect.createBlurEffect(
-                                                16f, 16f, Shader.TileMode.DECAL));
-                                    }
-                                    hs.animate()
-                                            .scaleX(0.94f)
-                                            .scaleY(0.94f)
-                                            .alpha(0.45f)
-                                            .setDuration(240)
-                                            .setInterpolator(DEPTH_INTERP)
-                                            .withLayer()
-                                            .start();
-                                }
-
-                                // Smoothly center Folder horizontally & vertically + cascade items!
+                                // Fluid staggered wave inside the folder
                                 folder.post(new Runnable() {
                                     @Override
                                     public void run() {
-                                        try {
-                                            View parent = (View) folder.getParent();
-                                            float targetTx = 0f;
-                                            float targetTy = 0f;
-                                            if (parent != null && folder.getWidth() > 0 && folder.getHeight() > 0) {
-                                                float wantLeft = (parent.getWidth() - folder.getWidth()) * 0.5f;
-                                                float wantTop = (parent.getHeight() - folder.getHeight()) * 0.44f;
-                                                targetTx = wantLeft - folder.getLeft();
-                                                targetTy = wantTop - folder.getTop();
-                                            }
-                                            folder.setRotation(0f);
-                                            folder.setScaleX(0.90f);
-                                            folder.setScaleY(0.90f);
-                                            folder.animate()
-                                                    .translationX(targetTx)
-                                                    .translationY(targetTy)
-                                                    .scaleX(1.0f)
-                                                    .scaleY(1.0f)
-                                                    .setDuration(300)
-                                                    .setInterpolator(FOLDER_INTERP)
-                                                    .start();
-                                        } catch (Throwable ignored) {}
-                                        animateFolderItems(folder);
+                                        if (folder instanceof ViewGroup) {
+                                            cascadeChildren((ViewGroup) folder, 0, 0, folder);
+                                        }
                                     }
                                 });
                             } catch (Throwable ignored) {}
@@ -346,13 +329,6 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void animateFolderItems(View folder) {
-        try {
-            if (!(folder instanceof ViewGroup)) return;
-            cascadeChildren((ViewGroup) folder, 0, 0, folder);
-        } catch (Throwable ignored) {}
-    }
-
     private static int cascadeChildren(ViewGroup vg, int depth, int idx, View ref) {
         if (depth > 4) return idx;
         int n = vg.getChildCount();
@@ -360,22 +336,20 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
             View child = vg.getChildAt(i);
             if (child == null || child.getVisibility() != View.VISIBLE) continue;
             if (child.getClass().getSimpleName().contains("BubbleTextView")) {
-                float offsetY = dp(ref, 18f);
-                float tilt = (idx % 2 == 0) ? -3.2f : 3.2f;
+                float offsetY = dp(ref, 14f);
                 child.animate().cancel();
                 child.setAlpha(0f);
                 child.setTranslationY(offsetY);
-                child.setScaleX(0.80f);
-                child.setScaleY(0.80f);
-                child.setRotation(tilt);
+                child.setScaleX(0.84f);
+                child.setScaleY(0.84f);
+                child.setRotation(0f);
                 child.animate()
                         .alpha(1f)
                         .translationY(0f)
                         .scaleX(1f)
                         .scaleY(1f)
-                        .rotation(0f)
-                        .setStartDelay(Math.min(180, idx * 18L))
-                        .setDuration(280)
+                        .setStartDelay(Math.min(160, idx * 16L))
+                        .setDuration(250)
                         .setInterpolator(ITEM_INTERP)
                         .withLayer()
                         .start();
@@ -387,19 +361,69 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         return idx;
     }
 
-    private void hookFolderCloseParallax(ClassLoader cl) {
-        XC_MethodHook restoreHook = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                View folder = (View) param.thisObject;
-                if (folder != null) restoreBehindFolder(folder);
-            }
-        };
+    private void hookFolderClose(ClassLoader cl) {
         try {
-            XposedHelpers.findAndHookMethod("com.android.launcher3.folder.Folder", cl, "animateClosed", restoreHook);
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.folder.Folder", cl, "animateClosed",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                View folder = (View) param.thisObject;
+                                if (folder == null) return;
+                                // Silky 120Hz shrink-out with zero translation snap!
+                                folder.animate().cancel();
+                                folder.setTranslationX(0f);
+                                folder.setTranslationY(0f);
+                                folder.setRotation(0f);
+                                folder.animate()
+                                        .scaleX(0.88f)
+                                        .scaleY(0.88f)
+                                        .alpha(0f)
+                                        .setDuration(170)
+                                        .setInterpolator(FOLDER_CLOSE_INTERP)
+                                        .start();
+                            } catch (Throwable ignored) {}
+                        }
+                    });
         } catch (Throwable ignored) {}
+
         try {
-            XposedHelpers.findAndHookMethod("com.android.launcher3.folder.Folder", cl, "closeComplete", boolean.class, restoreHook);
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.folder.Folder", cl, "closeComplete",
+                    boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                View folder = (View) param.thisObject;
+                                if (folder == null) return;
+                                folder.animate().cancel();
+                                folder.setScaleX(1.0f);
+                                folder.setScaleY(1.0f);
+                                folder.setAlpha(1.0f);
+                                folder.setTranslationX(0f);
+                                folder.setTranslationY(0f);
+                                folder.setRotation(0f);
+                                resetBackgroundViews(folder);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable ignored) {}
+    }
+
+    private void hookAllAppsReset(ClassLoader cl) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.allapps.ActivityAllAppsContainerView", cl,
+                    "onVisibilityChanged", View.class, int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            View v = (View) param.thisObject;
+                            if (v != null) resetBackgroundViews(v);
+                        }
+                    });
         } catch (Throwable ignored) {}
     }
 
@@ -414,15 +438,22 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                             try {
                                 View hotseat = (View) param.thisObject;
                                 if (hotseat == null) return;
-                                if (!(hotseat.getBackground() instanceof GradientDrawable)) {
+                                if (!(hotseat.getBackground() instanceof LiquidGlassDrawable)) {
                                     int padH = (int) dp(hotseat, 10f);
                                     int padV = (int) dp(hotseat, 6f);
-                                    hotseat.setBackground(makeLiquidGlass(hotseat, 34f, true));
+                                    hotseat.setBackground(new LiquidGlassDrawable(
+                                            dp(hotseat, 34f),
+                                            dp(hotseat, 1.15f),
+                                            0x99243A47, // muted frosted slate-teal pill
+                                            0xA6091B24
+                                    ));
                                     hotseat.setPadding(padH, padV, padH, padV);
-                                    hotseat.setElevation(dp(hotseat, 8f));
+                                    hotseat.setElevation(dp(hotseat, 4f));
                                 }
-                                // Guarantee clean lift above gesture bar even if DeviceProfile overwrites margins
-                                hotseat.setTranslationY(-dp(hotseat, 16f));
+                                if (Build.VERSION.SDK_INT >= 31) {
+                                    hotseat.setRenderEffect(null);
+                                }
+                                hotseat.setTranslationY(-dp(hotseat, 14f));
                                 ViewGroup.LayoutParams lp = hotseat.getLayoutParams();
                                 if (lp instanceof ViewGroup.MarginLayoutParams) {
                                     ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
@@ -458,7 +489,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 lastScrollMs = now;
                                 if (Math.abs(dx) < 2) return;
 
-                                float tilt = Math.max(-1.6f, Math.min(1.6f, -dx * 0.045f));
+                                float tilt = Math.max(-1.4f, Math.min(1.4f, -dx * 0.04f));
                                 ViewGroup ws = (ViewGroup) param.thisObject;
                                 for (int i = 0; i < ws.getChildCount(); i++) {
                                     View page = ws.getChildAt(i);
@@ -467,8 +498,8 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                         page.setRotation(tilt);
                                         page.animate()
                                                 .rotation(0f)
-                                                .setDuration(260)
-                                                .setInterpolator(FOLDER_INTERP)
+                                                .setDuration(240)
+                                                .setInterpolator(FOLDER_OPEN_INTERP)
                                                 .start();
                                     }
                                 }
