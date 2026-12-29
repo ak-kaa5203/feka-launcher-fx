@@ -67,7 +67,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
     private static final OvershootInterpolator SPRING_INTERP = new OvershootInterpolator(2.3f);
     private static final OvershootInterpolator ITEM_INTERP = new OvershootInterpolator(1.6f);
     private static final Interpolator FOLDER_OPEN_INTERP = new PathInterpolator(0.16f, 1.0f, 0.28f, 1.0f);
-    private static final Interpolator FOLDER_CLOSE_INTERP = new PathInterpolator(0.32f, 0.0f, 0.16f, 1.0f);
+    private static final Interpolator FOLDER_CLOSE_INTERP = new PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f);
     private static final float HOTSEAT_LIFT_DP = 36f; // native bottomMargin => never squashes icons or gets reset!
 
     private static final ExecutorService BLUR_EXEC = Executors.newSingleThreadExecutor();
@@ -110,6 +110,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
     private static final RectF SF_INNER_RECT = new RectF();
     private static Shader sDrawerTintShader = null;
     private static Shader sDrawerSheenShader = null;
+    private static Shader sDrawerTealOrbShader = null;
     private static Shader sGlassInnerRimShader = null;
     private static int sCachedDrawerH = -1;
     private static int sCachedDrawerW = -1;
@@ -161,7 +162,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.9.2: Unified Silky 120Hz Folder Close + Liquid Specular active");
+        XposedBridge.log("feka-launcher-fx v1.9.3: Compact SuperFolder Icons + Soft Card Close + Ambient Bokeh Drawer active");
     }
 
     private static boolean shouldBeSuperFolder(Object folderIcon) {
@@ -370,12 +371,13 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 // 5. HyperOS 4 inner 2x2 grid: 3 big direct-launch icons + smart-centered mini-cluster
                                 List<?> items = getFolderItems(fi);
                                 if (items != null && !items.isEmpty()) {
-                                    float innerPad = dp(fi, 16f);
+                                    float innerPad = dp(fi, 22f);
                                     float innerW = SF_RECT.width() - innerPad * 2f;
                                     float innerH = SF_RECT.height() - innerPad * 2f;
                                     float cellW = innerW * 0.5f;
                                     float cellH = innerH * 0.5f;
-                                    float bigR = Math.min(cellW, cellH) * 0.40f;
+                                    // Crisp compact icons (~22% smaller than standalone 179px home icons!)
+                                    float bigR = Math.min(cellW, cellH) * 0.325f;
                                     Context ctx = fi.getContext();
 
                                     for (int slot = 0; slot < 3 && slot < items.size(); slot++) {
@@ -1272,9 +1274,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
             XposedBridge.log("feka-launcher-fx: skip Folder.animateOpen(List,int) (" + t.getMessage() + ")");
         }
 
-        // 4. UNIFIED silky 120Hz Folder.animateClosed() — replaces Trebuchet's mismatched mClipPath
-        //    + broken 1x1 top-left corner pivot with ONE single GPU-matrix glide directly into
-        //    the exact center of the 2x2 Super Folder card (or 1x1 bubble)!
+        // 4. Effortless iOS 26 / HyperOS 4 soft-card dismissal (no tiny warp/corner snap!)
         try {
             XposedHelpers.findAndHookMethod(
                     "com.android.launcher3.folder.Folder", cl, "animateClosed",
@@ -1284,12 +1284,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                             try {
                                 final View folder = (View) param.thisObject;
                                 if (folder == null) return;
-                                Object iconObj = XposedHelpers.getObjectField(folder, "mFolderIcon");
-                                View dragLayer = getDragLayerSafe(folder);
-                                if (!(iconObj instanceof View) || dragLayer == null) return;
-                                final View iconView = (View) iconObj;
 
-                                // Cancel any running Trebuchet AnimatorSet so zero animations fight
                                 try {
                                     Method cancel = folder.getClass().getMethod("cancelRunningAnimations");
                                     cancel.invoke(folder);
@@ -1297,32 +1292,15 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 setObjFieldSafe(folder, "mIsAnimatingClosed", Boolean.TRUE);
                                 setObjFieldSafe(folder, "mClipPath", null);
 
-                                // Compute exact icon center vs folder center in DragLayer coordinates
-                                int[] dlLoc = new int[2];
-                                int[] icLoc = new int[2];
-                                dragLayer.getLocationOnScreen(dlLoc);
-                                iconView.getLocationOnScreen(icLoc);
-
-                                float iconCx = (icLoc[0] - dlLoc[0]) + iconView.getWidth() * 0.5f;
-                                float iconCy = (icLoc[1] - dlLoc[1]) + iconView.getHeight() * 0.5f;
-                                float folderCx = folder.getLeft() + folder.getWidth() * 0.5f;
-                                float folderCy = folder.getTop() + folder.getHeight() * 0.5f;
-
-                                boolean isSf = isSuperFolderIcon(iconObj);
-                                float targetScale = isSf ? 0.44f : 0.24f;
-                                float targetTx = iconCx - folderCx;
-                                float targetTy = iconCy - folderCy;
-
                                 folder.setPivotX(folder.getWidth() * 0.5f);
                                 folder.setPivotY(folder.getHeight() * 0.5f);
                                 folder.animate().cancel();
                                 folder.animate()
-                                        .translationX(targetTx)
-                                        .translationY(targetTy)
-                                        .scaleX(targetScale)
-                                        .scaleY(targetScale)
+                                        .translationYBy(dp(folder, 24f))
+                                        .scaleX(0.84f)
+                                        .scaleY(0.84f)
                                         .alpha(0f)
-                                        .setDuration(260L)
+                                        .setDuration(220L)
                                         .setInterpolator(FOLDER_CLOSE_INTERP)
                                         .withEndAction(new Runnable() {
                                             @Override
@@ -1578,19 +1556,14 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                         protected void afterHookedMethod(MethodHookParam param) {
                             try {
                                 View v = (View) param.thisObject;
-                                if (v == null) return;
-                                clearRenderEffects(v);
-                                if (v.getVisibility() == View.VISIBLE) {
-                                    // Refresh cached blurred snapshot off-thread right as drawer opens
-                                    captureDrawerBackdrop(v);
-                                }
+                                if (v != null) clearRenderEffects(v);
                             } catch (Throwable ignored) {}
                         }
                     });
         } catch (Throwable ignored) {}
 
-        // Draw cached one-shot blurred Dark Liquid Glass directly behind AllApps icons in dispatchDraw!
-        // Guarantees 0 sharp icon bleed-through AND stays locked 120fps (single GPU bitmap blit!).
+        // Real-time ambient indigo-ocean bokeh backdrop in App Drawer (NO frozen Home screenshot!)
+        // Fades smoothly with translationY as the drawer slides open/closed at locked 120fps!
         try {
             XposedHelpers.findAndHookMethod(
                     "com.android.launcher3.allapps.ActivityAllAppsContainerView", cl,
@@ -1606,43 +1579,51 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 int h = v.getHeight();
                                 if (w <= 0 || h <= 0) return;
 
+                                float ty = Math.abs(v.getTranslationY());
+                                float prog = 1f - Math.min(1f, ty / (h * 0.65f));
+                                if (prog <= 0.02f) return;
+                                int a = Math.round(255f * prog);
+
                                 if (sCachedDrawerW != w || sCachedDrawerH != h || sDrawerTintShader == null) {
                                     sCachedDrawerW = w;
                                     sCachedDrawerH = h;
+                                    float r = Math.max(w, h) * 0.58f;
                                     sDrawerTintShader = new LinearGradient(
                                             0f, 0f, w * 0.25f, h,
-                                            new int[]{0x9E061520, 0xAC040F17, 0xB8030C12},
+                                            new int[]{0xE80A111D, 0xEC07101B, 0xF0050A12},
                                             new float[]{0f, 0.52f, 1f},
                                             Shader.TileMode.CLAMP);
                                     sDrawerSheenShader = new RadialGradient(
-                                            w * 0.16f, h * 0.04f, Math.max(w, h) * 0.65f,
-                                            new int[]{0x2EFFFFFF, 0x06FFFFFF, 0x00FFFFFF},
-                                            new float[]{0f, 0.45f, 1f},
+                                            w * 0.82f, h * 0.16f, r * 0.72f,
+                                            new int[]{0x386366F1, 0x1238BDF8, 0x00000000},
+                                            new float[]{0f, 0.48f, 1f},
+                                            Shader.TileMode.CLAMP);
+                                    sDrawerTealOrbShader = new RadialGradient(
+                                            w * 0.14f, h * 0.78f, w * 0.85f,
+                                            new int[]{0x300EA5E9, 0x0C14B8A6, 0x00000000},
+                                            new float[]{0f, 0.5f, 1f},
                                             Shader.TileMode.CLAMP);
                                 }
 
-                                Bitmap bd = sDrawerBackdrop;
-                                if (bd != null && !bd.isRecycled()) {
-                                    SRC_RECT.set(0, 0, bd.getWidth(), bd.getHeight());
-                                    DST_RECT.set(0f, 0f, w, h);
-                                    DRAWER_IMG_PAINT.setAlpha(255);
-                                    canvas.drawBitmap(bd, SRC_RECT, DST_RECT, DRAWER_IMG_PAINT);
-                                    DRAWER_TINT_PAINT.setShader(sDrawerTintShader);
-                                    DRAWER_TINT_PAINT.setAlpha(255);
-                                    canvas.drawRect(0f, 0f, w, h, DRAWER_TINT_PAINT);
-                                    DRAWER_SHEEN_PAINT.setShader(sDrawerSheenShader);
-                                    DRAWER_SHEEN_PAINT.setAlpha(255);
-                                    canvas.drawRect(0f, 0f, w, h, DRAWER_SHEEN_PAINT);
-                                } else {
-                                    // Instant clean dark ocean fallback while first PixelCopy runs (~30ms)
-                                    canvas.drawColor(0xF505141E);
-                                }
+                                DRAWER_TINT_PAINT.setShader(sDrawerTintShader);
+                                DRAWER_TINT_PAINT.setAlpha(a);
+                                canvas.drawRect(0f, 0f, w, h, DRAWER_TINT_PAINT);
+
+                                // Ambient Noctalia-indigo & ocean bokeh orb (top-right)
+                                DRAWER_SHEEN_PAINT.setShader(sDrawerSheenShader);
+                                DRAWER_SHEEN_PAINT.setAlpha(a);
+                                canvas.drawRect(0f, 0f, w, h, DRAWER_SHEEN_PAINT);
+
+                                // Soft teal-cyan ambient bokeh orb (bottom-left, cached!)
+                                DRAWER_IMG_PAINT.setShader(sDrawerTealOrbShader);
+                                DRAWER_IMG_PAINT.setAlpha(a);
+                                canvas.drawRect(0f, 0f, w, h, DRAWER_IMG_PAINT);
                             } catch (Throwable ignored) {}
                         }
                     });
         } catch (Throwable ignored) {}
 
-        // Capture one-shot home snapshot when drawer pulls up & keep ScrimView clean transparent
+        // Keep ScrimView clean & lightly dimmed (no frozen screenshot or bright icon bleed!)
         try {
             XposedHelpers.findAndHookMethod(
                     "com.android.launcher3.views.ScrimView", cl,
@@ -1653,15 +1634,8 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                             try {
                                 int col = (Integer) param.args[0];
                                 int a = Color.alpha(col);
-                                int prevA = sDrawerScrimAlpha;
-                                sDrawerScrimAlpha = a;
-                                if (a >= 12 && prevA < 12) {
-                                    captureDrawerBackdrop((View) param.thisObject);
-                                } else if (a == 0 && prevA > 0) {
-                                    sDrawerCapturing = false;
-                                }
                                 if (a >= 12) {
-                                    param.args[0] = 0x00000000;
+                                    param.args[0] = (Math.min(170, Math.round(a * 0.70f)) << 24) | 0x060C16;
                                 }
                             } catch (Throwable ignored) {}
                         }
