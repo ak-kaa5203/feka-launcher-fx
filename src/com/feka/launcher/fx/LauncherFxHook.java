@@ -1,6 +1,10 @@
 package com.feka.launcher.fx;
 
 import android.animation.ObjectAnimator;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -29,6 +33,10 @@ import android.view.animation.OvershootInterpolator;
 import android.view.animation.PathInterpolator;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -95,12 +103,30 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
 
     private static long lastScrollMs = 0L;
     private static int lastScrollX = 0;
+    // Dynamic Soft Light Glass sheen shift driven solely by Workspace scroll (0% idle battery drain!)
+    private static volatile float sScrollShift = 0f;
+
+    // HyperOS 4 Super Folder (2x2) cached icon & drawing state
+    private static final Map<String, Drawable> sSfIconCache = new HashMap<String, Drawable>();
+    private static final Paint SF_FILL = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint SF_FROST = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint SF_RIM = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint SF_CLUSTER_BG = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final RectF SF_RECT = new RectF();
+    private static final Path SF_CLIP = new Path();
+    private static float sSfDownX = 0f;
+    private static float sSfDownY = 0f;
+    private static long sSfDownMs = 0L;
+    private static boolean sSfMoved = false;
 
     static {
         PREVIEW_BASE.setStyle(Paint.Style.FILL);
         PREVIEW_GLOW.setStyle(Paint.Style.FILL);
         PREVIEW_RIM.setStyle(Paint.Style.STROKE);
         GLASS_RIM.setStyle(Paint.Style.STROKE);
+        SF_RIM.setStyle(Paint.Style.STROKE);
+        SF_CLUSTER_BG.setStyle(Paint.Style.FILL);
+        SF_CLUSTER_BG.setColor(0x2AE2F1F5);
     }
 
     @Override
@@ -109,6 +135,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
 
         hookTouchJiggle("com.android.launcher3.BubbleTextView", lpparam.classLoader);
         hookTouchJiggle("com.android.launcher3.folder.FolderIcon", lpparam.classLoader);
+        hookSuperFolders2x2(lpparam.classLoader);
         hookGrid4x6Hotseat5(lpparam.classLoader);
         hookSquareWorkspaceCells(lpparam.classLoader);
         hookPreviewBackgroundGlass(lpparam.classLoader);
@@ -119,7 +146,256 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.7.2: Native-Margin Raised Wide 5-Dock + Off-Thread Frost + 1:1 4x6 active");
+        XposedBridge.log("feka-launcher-fx v1.8.0: HyperOS 4 Super Folders 2x2 + Soft Light Sheen + 1:1 4x6 active");
+    }
+
+    private static boolean isSuperFolderIcon(Object folderIcon) {
+        try {
+            Object info = XposedHelpers.getObjectField(folderIcon, "mInfo");
+            if (info == null) return false;
+            int sx = getIntFieldSafe(info, "spanX", 1);
+            int sy = getIntFieldSafe(info, "spanY", 1);
+            return sx >= 2 && sy >= 2;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static List<?> getFolderItems(Object folderIcon) {
+        try {
+            Object info = XposedHelpers.getObjectField(folderIcon, "mInfo");
+            if (info == null) return null;
+            Object contents = XposedHelpers.getObjectField(info, "contents");
+            if (contents instanceof List) return (List<?>) contents;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Intent getItemIntent(Object item) {
+        if (item == null) return null;
+        try {
+            Method m = item.getClass().getMethod("getIntent");
+            Object res = m.invoke(item);
+            if (res instanceof Intent) return (Intent) res;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Drawable getCachedItemIcon(Context ctx, Object item) {
+        if (ctx == null || item == null) return null;
+        try {
+            Intent intent = getItemIntent(item);
+            ComponentName cn = intent != null ? intent.getComponent() : null;
+            if (cn == null) {
+                try {
+                    Method m = item.getClass().getMethod("getTargetComponent");
+                    Object r = m.invoke(item);
+                    if (r instanceof ComponentName) cn = (ComponentName) r;
+                } catch (Throwable ignored) {}
+            }
+            String key = cn != null ? cn.flattenToShortString() : null;
+            if (key == null) return null;
+            Drawable cached = sSfIconCache.get(key);
+            if (cached != null) return cached;
+
+            PackageManager pm = ctx.getPackageManager();
+            Drawable d = pm.getActivityIcon(cn);
+            if (d != null) {
+                sSfIconCache.put(key, d);
+                return d;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static void drawCircularIcon(Canvas canvas, Drawable icon, float cx, float cy, float radius) {
+        if (icon == null) return;
+        int save = canvas.save();
+        SF_CLIP.reset();
+        SF_CLIP.addCircle(cx, cy, radius, Path.Direction.CW);
+        canvas.clipPath(SF_CLIP);
+        int l = Math.round(cx - radius);
+        int t = Math.round(cy - radius);
+        int r = Math.round(cx + radius);
+        int b = Math.round(cy + radius);
+        icon.setBounds(l, t, r, b);
+        icon.draw(canvas);
+        canvas.restoreToCount(save);
+    }
+
+    /**
+     * HyperOS 4 Super Folder (2x2):
+     *   - Rustify Deep Sea Soft Light Glass card matching widget padding (5dp)
+     *   - Dynamic specular sheen subtly shifts with Workspace horizontal scroll (0% idle drain)
+     *   - 3 BIG direct-launch circular icons (top-left, top-right, bottom-left)
+     *   - 1 translucent mini-cluster pill (bottom-right) with up to 4 tiny previews (tap opens folder!)
+     */
+    private void hookSuperFolders2x2(ClassLoader cl) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.folder.FolderIcon", cl,
+                    "dispatchDraw", Canvas.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                View fi = (View) param.thisObject;
+                                Canvas canvas = (Canvas) param.args[0];
+                                if (fi == null || canvas == null) return;
+                                if (!isSuperFolderIcon(fi)) return;
+
+                                int w = fi.getWidth();
+                                int h = fi.getHeight();
+                                if (w <= 0 || h <= 0) return;
+
+                                float pad = dp(fi, 5f); // exact match with widget_canvas.xml 5dp padding!
+                                float rimPx = dp(fi, 1.3f);
+                                float rad = Math.min(dp(fi, 30f), Math.min(w, h) * 0.22f);
+                                SF_RECT.set(pad, pad, w - pad, h - pad);
+
+                                // 1. Muted deep ocean teal Soft Light Glass base
+                                SF_FILL.setShader(new LinearGradient(
+                                        SF_RECT.left, SF_RECT.top, SF_RECT.left, SF_RECT.bottom,
+                                        new int[]{0xC41E3B4A, 0xCE081F2B, 0xDA05151E},
+                                        new float[]{0f, 0.55f, 1f},
+                                        Shader.TileMode.CLAMP));
+                                canvas.drawRoundRect(SF_RECT, rad, rad, SF_FILL);
+
+                                // 2. Cloudy inner white frost glow along top & bottom edges
+                                SF_FROST.setShader(new LinearGradient(
+                                        SF_RECT.left, SF_RECT.top, SF_RECT.left, SF_RECT.bottom,
+                                        new int[]{0x2EFFFFFF, 0x05FFFFFF, 0x04FFFFFF, 0x24E2F1F5},
+                                        new float[]{0f, 0.26f, 0.74f, 1f},
+                                        Shader.TileMode.CLAMP));
+                                canvas.drawRoundRect(SF_RECT, rad, rad, SF_FROST);
+
+                                // 3. Dynamic Soft Light sheen driven by Workspace scroll (0% idle drain!)
+                                float shiftX = SF_RECT.width() * (0.20f + 0.30f * sScrollShift);
+                                float bloomR = Math.max(SF_RECT.width(), SF_RECT.height()) * 0.72f;
+                                SF_FROST.setShader(new RadialGradient(
+                                        SF_RECT.left + shiftX, SF_RECT.top + SF_RECT.height() * 0.08f,
+                                        bloomR,
+                                        new int[]{0x28FFFFFF, 0x00FFFFFF},
+                                        new float[]{0f, 1f},
+                                        Shader.TileMode.CLAMP));
+                                canvas.drawRoundRect(SF_RECT, rad, rad, SF_FROST);
+
+                                // 4. Delicate white specular rim shifted subtly with scroll sheen
+                                float rimShift = SF_RECT.width() * 0.22f * sScrollShift;
+                                SF_RIM.setStrokeWidth(rimPx);
+                                SF_RIM.setShader(new LinearGradient(
+                                        SF_RECT.left + rimShift, SF_RECT.top,
+                                        SF_RECT.right + rimShift, SF_RECT.bottom,
+                                        new int[]{0x7AFFFFFF, 0x22FFFFFF, 0x1AFFFFFF, 0x5EE2F1F5},
+                                        new float[]{0f, 0.34f, 0.68f, 1f},
+                                        Shader.TileMode.CLAMP));
+                                canvas.drawRoundRect(SF_RECT, rad, rad, SF_RIM);
+
+                                // 5. HyperOS 4 inner 2x2 grid: 3 big direct-launch icons + 1 mini-cluster
+                                List<?> items = getFolderItems(fi);
+                                if (items != null && !items.isEmpty()) {
+                                    float innerPad = dp(fi, 16f);
+                                    float innerW = SF_RECT.width() - innerPad * 2f;
+                                    float innerH = SF_RECT.height() - innerPad * 2f;
+                                    float cellW = innerW * 0.5f;
+                                    float cellH = innerH * 0.5f;
+                                    float bigR = Math.min(cellW, cellH) * 0.40f;
+                                    Context ctx = fi.getContext();
+
+                                    for (int slot = 0; slot < 3 && slot < items.size(); slot++) {
+                                        int col = slot % 2;
+                                        int row = slot / 2;
+                                        float cx = SF_RECT.left + innerPad + (col + 0.5f) * cellW;
+                                        float cy = SF_RECT.top + innerPad + (row + 0.5f) * cellH;
+                                        Drawable icon = getCachedItemIcon(ctx, items.get(slot));
+                                        drawCircularIcon(canvas, icon, cx, cy, bigR);
+                                    }
+
+                                    // Slot 3 (bottom-right): frosted mini-cluster pill for remaining apps
+                                    float clCx = SF_RECT.left + innerPad + 1.5f * cellW;
+                                    float clCy = SF_RECT.top + innerPad + 1.5f * cellH;
+                                    canvas.drawCircle(clCx, clCy, bigR, SF_CLUSTER_BG);
+
+                                    if (items.size() > 3) {
+                                        float miniR = bigR * 0.34f;
+                                        float off = bigR * 0.42f;
+                                        int maxMini = Math.min(7, items.size());
+                                        for (int m = 3; m < maxMini; m++) {
+                                            int mi = m - 3;
+                                            float mx = clCx + ((mi % 2 == 0) ? -off : off);
+                                            float my = clCy + ((mi < 2) ? -off : off);
+                                            Drawable miniIcon = getCachedItemIcon(ctx, items.get(m));
+                                            drawCircularIcon(canvas, miniIcon, mx, my, miniR);
+                                        }
+                                    }
+                                }
+
+                                // Skip Trebuchet's default tiny circle + overlapping title
+                                param.setResult(null);
+                            } catch (Throwable t) {
+                                XposedBridge.log("feka-fx superfolder draw err: " + t.getMessage());
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log("feka-launcher-fx: skip SuperFolder dispatchDraw (" + t.getMessage() + ")");
+        }
+
+        // Direct-launch tap on the 3 hero icons; mini-cluster (slot 3) opens full frosted folder!
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.folder.FolderIcon", cl,
+                    "onTouchEvent", MotionEvent.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                View fi = (View) param.thisObject;
+                                MotionEvent ev = (MotionEvent) param.args[0];
+                                if (fi == null || ev == null || !isSuperFolderIcon(fi)) return;
+
+                                int act = ev.getActionMasked();
+                                if (act == MotionEvent.ACTION_DOWN) {
+                                    sSfDownX = ev.getX();
+                                    sSfDownY = ev.getY();
+                                    sSfDownMs = System.currentTimeMillis();
+                                    sSfMoved = false;
+                                } else if (act == MotionEvent.ACTION_MOVE) {
+                                    float dist = Math.abs(ev.getX() - sSfDownX) + Math.abs(ev.getY() - sSfDownY);
+                                    if (dist > dp(fi, 14f)) sSfMoved = true;
+                                } else if (act == MotionEvent.ACTION_UP) {
+                                    long held = System.currentTimeMillis() - sSfDownMs;
+                                    if (!sSfMoved && held < 420L) {
+                                        float midX = fi.getWidth() * 0.5f;
+                                        float midY = fi.getHeight() * 0.5f;
+                                        int col = ev.getX() >= midX ? 1 : 0;
+                                        int row = ev.getY() >= midY ? 1 : 0;
+                                        int slot = row * 2 + col;
+                                        if (slot < 3) {
+                                            List<?> items = getFolderItems(fi);
+                                            if (items != null && slot < items.size()) {
+                                                Intent launch = getItemIntent(items.get(slot));
+                                                if (launch != null) {
+                                                    Intent copy = new Intent(launch);
+                                                    copy.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                                                            | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                                                    fi.getContext().startActivity(copy);
+                                                    fi.animate().cancel();
+                                                    fi.animate().scaleX(1f).scaleY(1f).rotation(0f)
+                                                            .setDuration(260).setInterpolator(SPRING_INTERP).start();
+                                                    param.setResult(Boolean.TRUE);
+                                                }
+                                            }
+                                        }
+                                        // slot == 3 falls through to normal FolderIcon click => opens frosted folder!
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log("feka-launcher-fx: skip SuperFolder onTouch (" + t.getMessage() + ")");
+        }
     }
 
     /**
@@ -672,9 +948,10 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 canvas.drawCircle(cx, cy, r, PREVIEW_GLOW);
 
                                 PREVIEW_RIM.setStrokeWidth(Math.max(2.2f, r * 0.036f));
+                                float rimShift = r * 0.35f * sScrollShift;
                                 PREVIEW_RIM.setShader(new LinearGradient(
-                                        cx - r, cy - r, cx + r, cy + r,
-                                        new int[]{0x66FFFFFF, 0x1EFFFFFF, 0x1AFFFFFF, 0x52E2F1F5},
+                                        cx - r + rimShift, cy - r, cx + r + rimShift, cy + r,
+                                        new int[]{0x72FFFFFF, 0x1EFFFFFF, 0x1AFFFFFF, 0x58E2F1F5},
                                         new float[]{0f, 0.36f, 0.68f, 1f},
                                         Shader.TileMode.CLAMP));
                                 canvas.drawCircle(cx, cy, r - PREVIEW_RIM.getStrokeWidth() * 0.5f, PREVIEW_RIM);
@@ -701,14 +978,15 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 if (v == null || ev == null) return;
 
                                 int action = ev.getActionMasked();
+                                boolean isSf = className.endsWith("FolderIcon") && isSuperFolderIcon(v);
                                 if (action == MotionEvent.ACTION_DOWN) {
                                     float half = Math.max(1f, v.getWidth() * 0.5f);
                                     float norm = Math.max(-1f, Math.min(1f, (ev.getX() - half) / half));
                                     v.animate().cancel();
                                     v.animate()
-                                            .scaleX(0.89f)
-                                            .scaleY(0.89f)
-                                            .rotation(norm * 2.5f)
+                                            .scaleX(isSf ? 0.96f : 0.89f)
+                                            .scaleY(isSf ? 0.96f : 0.89f)
+                                            .rotation(isSf ? 0f : norm * 2.5f)
                                             .setDuration(70)
                                             .setInterpolator(PRESS_INTERP)
                                             .start();
@@ -1203,6 +1481,10 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 lastScrollX = l;
                                 lastScrollMs = now;
                                 if (Math.abs(dx) < 2) return;
+
+                                // Update Soft Light Glass specular sheen across all folders (0% idle drain!)
+                                sScrollShift = Math.max(-1f, Math.min(1f, (l % 1080) / 540f - 1f));
+                                if (l == 0) sScrollShift = 0f;
 
                                 float tilt = Math.max(-1.4f, Math.min(1.4f, -dx * 0.04f));
                                 ViewGroup ws = (ViewGroup) param.thisObject;
