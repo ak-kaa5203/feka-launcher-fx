@@ -16,9 +16,13 @@ import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.MotionEvent;
+import android.view.PixelCopy;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.Interpolator;
 import android.view.animation.OvershootInterpolator;
@@ -98,7 +102,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.6.0: 4x6 Grid + 5-Icon Dock + Vibrant Optical Frost Glass active");
+        XposedBridge.log("feka-launcher-fx v1.6.1: 4x6 Grid + 5-Icon Dock + Real GPU Optical Frost Glass active");
     }
 
     /** Override Trebuchet's 4_by_5 GridOption into a genuine 4x6 grid with 5 hotseat dock icons */
@@ -264,45 +268,123 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
-    /** Capture 1/8-scale workspace+hotseat snapshot and blur ONLY for inside the opened Folder */
-    private static void captureBlurredBackdrop(View ref) {
+    /** Helper to pull Window from Launcher Activity / Context for PixelCopy GPU capture */
+    private static Window getWindowSafe(View ref) {
         try {
-            View dragLayer = getDragLayerSafe(ref);
-            if (dragLayer == null || dragLayer.getWidth() <= 0 || dragLayer.getHeight() <= 0) return;
-
-            int dw = dragLayer.getWidth();
-            int dh = dragLayer.getHeight();
-            int bw = Math.max(16, Math.round(dw * BACKDROP_SCALE));
-            int bh = Math.max(16, Math.round(dh * BACKDROP_SCALE));
-
-            Bitmap bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
-            Canvas c = new Canvas(bmp);
-            // Rich muted abyssal ocean base behind any transparent wallpaper pixels
-            c.drawColor(0xFF04141C);
-            c.scale(BACKDROP_SCALE, BACKDROP_SCALE);
-
-            View ws = findInDragLayer(ref, "workspace");
-            if (ws != null && ws.getVisibility() == View.VISIBLE) {
-                int save = c.save();
-                c.translate(ws.getLeft() + ws.getTranslationX(), ws.getTop() + ws.getTranslationY());
-                ws.draw(c);
-                c.restoreToCount(save);
+            Object ctx = XposedHelpers.getObjectField(ref, "mActivityContext");
+            if (ctx instanceof android.app.Activity) {
+                return ((android.app.Activity) ctx).getWindow();
             }
-            View hs = findInDragLayer(ref, "hotseat");
-            if (hs != null && hs.getVisibility() == View.VISIBLE) {
-                int save = c.save();
-                c.translate(hs.getLeft() + hs.getTranslationX(), hs.getTop() + hs.getTranslationY());
-                hs.draw(c);
-                c.restoreToCount(save);
-            }
-
-            // Sweet-spot optical frosted acrylic blur (radius 5, 2 passes at 1/4 res => ~20px glowing bokeh!)
-            fastBoxBlur(bmp, 5, 2);
-
-            sBlurredBackdrop = bmp;
-            sBackdropW = dw;
-            sBackdropH = dh;
         } catch (Throwable ignored) {}
+        try {
+            android.content.Context c = ref.getContext();
+            while (c instanceof android.content.ContextWrapper) {
+                if (c instanceof android.app.Activity) return ((android.app.Activity) c).getWindow();
+                c = ((android.content.ContextWrapper) c).getBaseContext();
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Bitmap compositeAndBlur(Bitmap raw, int dw, int dh) {
+        int bw = raw.getWidth();
+        int bh = raw.getHeight();
+        // Composite onto rich deep ocean teal base so transparent wallpaper areas stay lush
+        Bitmap comp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+        Canvas cc = new Canvas(comp);
+        cc.drawColor(0xFF061B26);
+        cc.drawBitmap(raw, 0f, 0f, null);
+
+        // Count real captured non-base pixels for diagnostic certainty
+        int nonBase = 0;
+        int[] probe = new int[bw * bh];
+        comp.getPixels(probe, 0, bw, 0, 0, bw, bh);
+        for (int i = 0; i < probe.length; i += 7) {
+            int p = probe[i];
+            int dr = Math.abs(((p >> 16) & 0xFF) - 0x06);
+            int dg = Math.abs(((p >> 8) & 0xFF) - 0x1B);
+            int db = Math.abs((p & 0xFF) - 0x26);
+            if (dr + dg + db > 18) nonBase++;
+        }
+
+        // Sweet-spot optical frosted acrylic blur (radius 6, 2 passes at 1/4 res => ~24px bokeh!)
+        fastBoxBlur(comp, 6, 2);
+
+        XposedBridge.log("feka-fx blur: " + bw + "x" + bh + " from " + dw + "x" + dh + " nonBase=" + nonBase);
+        return comp;
+    }
+
+    /** Capture 1/4-scale workspace+hotseat snapshot and blur ONLY for inside the opened Folder */
+    private static void captureBlurredBackdrop(final View ref) {
+        try {
+            final View dragLayer = getDragLayerSafe(ref);
+            if (dragLayer == null || dragLayer.getWidth() <= 0 || dragLayer.getHeight() <= 0) {
+                XposedBridge.log("feka-fx blur: dragLayer null or empty");
+                return;
+            }
+
+            final int dw = dragLayer.getWidth();
+            final int dh = dragLayer.getHeight();
+            final int bw = Math.max(32, Math.round(dw * BACKDROP_SCALE));
+            final int bh = Math.max(32, Math.round(dh * BACKDROP_SCALE));
+
+            // 1. Instant synchronous software draw (properly accounting for scrollX/scrollY!)
+            //    Draws current Workspace icons + Hotseat icons directly into 1/4-res bitmap.
+            try {
+                Bitmap sw = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+                Canvas c = new Canvas(sw);
+                c.scale(BACKDROP_SCALE, BACKDROP_SCALE);
+
+                View ws = findInDragLayer(ref, "workspace");
+                if (ws != null && ws.getVisibility() == View.VISIBLE) {
+                    int save = c.save();
+                    c.translate(ws.getLeft() + ws.getTranslationX() - ws.getScrollX(),
+                            ws.getTop() + ws.getTranslationY() - ws.getScrollY());
+                    ws.draw(c);
+                    c.restoreToCount(save);
+                }
+                View hs = findInDragLayer(ref, "hotseat");
+                if (hs != null && hs.getVisibility() == View.VISIBLE) {
+                    int save = c.save();
+                    c.translate(hs.getLeft() + hs.getTranslationX() - hs.getScrollX(),
+                            hs.getTop() + hs.getTranslationY() - hs.getScrollY());
+                    hs.draw(c);
+                    c.restoreToCount(save);
+                }
+                sBlurredBackdrop = compositeAndBlur(sw, dw, dh);
+                sBackdropW = dw;
+                sBackdropH = dh;
+            } catch (Throwable t) {
+                XposedBridge.log("feka-fx blur sw err: " + t.getMessage());
+            }
+
+            // 2. GPU PixelCopy upgrade (captures hardware-accelerated icons, widgets, shadows,
+            //    AND live/system wallpaper pixels directly from the Surface!)
+            if (Build.VERSION.SDK_INT >= 26) {
+                Window win = getWindowSafe(ref);
+                if (win != null) {
+                    final Bitmap gpu = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+                    PixelCopy.request(win, new Rect(0, 0, dw, dh), gpu,
+                            new PixelCopy.OnPixelCopyFinishedListener() {
+                                @Override
+                                public void onPixelCopyFinished(int copyResult) {
+                                    if (copyResult == PixelCopy.SUCCESS) {
+                                        try {
+                                            sBlurredBackdrop = compositeAndBlur(gpu, dw, dh);
+                                            sBackdropW = dw;
+                                            sBackdropH = dh;
+                                            ref.invalidate();
+                                        } catch (Throwable ignored) {}
+                                    } else {
+                                        XposedBridge.log("feka-fx blur pixelcopy code=" + copyResult);
+                                    }
+                                }
+                            }, new Handler(Looper.getMainLooper()));
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("feka-fx blur err: " + t.getMessage());
+        }
     }
 
     private static void fastBoxBlur(Bitmap bmp, int radius, int passes) {
@@ -409,11 +491,11 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
             canvas.drawColor(0xFF061A24);
         }
 
-        // 2. Translucent Rustify muted deep-teal frost tint (~38-45% opacity so blurred
-        //    icons & wallpaper bokeh shine clearly through the frosted glass!)
+        // 2. Light translucent Rustify deep-teal frost tint (~27-35% opacity so blurred
+        //    icons & colorful bokeh shine clearly and unmistakably through the glass!)
         GLASS_FILL.setShader(new LinearGradient(
                 0f, 0f, 0f, h,
-                0x621C3C4C, 0x74061B26, Shader.TileMode.CLAMP));
+                0x461E3E4E, 0x5A061A24, Shader.TileMode.CLAMP));
         canvas.drawRect(0f, 0f, w, h, GLASS_FILL);
 
         // 3. Cloudy inner white frost glow along top & bottom edges (matches < | > pill ref!)
