@@ -278,7 +278,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                     ws.animate().cancel();
                                     if (Build.VERSION.SDK_INT >= 31) {
                                         ws.setRenderEffect(RenderEffect.createBlurEffect(
-                                                28f, 28f, Shader.TileMode.CLAMP));
+                                                26f, 26f, Shader.TileMode.DECAL));
                                     }
                                     ws.animate()
                                             .scaleX(0.90f)
@@ -297,7 +297,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                     hs.animate().cancel();
                                     if (Build.VERSION.SDK_INT >= 31) {
                                         hs.setRenderEffect(RenderEffect.createBlurEffect(
-                                                18f, 18f, Shader.TileMode.CLAMP));
+                                                16f, 16f, Shader.TileMode.DECAL));
                                     }
                                     hs.animate()
                                             .scaleX(0.94f)
