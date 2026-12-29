@@ -71,7 +71,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
     private static Bitmap sBlurredBackdrop = null;
     private static int sBackdropW = 0;
     private static int sBackdropH = 0;
-    private static final float BACKDROP_SCALE = 0.125f; // 1/8 scale => ~135x300 px (<1ms blur)
+    private static final float BACKDROP_SCALE = 0.25f; // 1/4 scale => ~270x600 px (crisp frosted bokeh!)
 
     private static long lastScrollMs = 0L;
     private static int lastScrollX = 0;
@@ -89,6 +89,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
 
         hookTouchJiggle("com.android.launcher3.BubbleTextView", lpparam.classLoader);
         hookTouchJiggle("com.android.launcher3.folder.FolderIcon", lpparam.classLoader);
+        hookGrid4x6Hotseat5(lpparam.classLoader);
         hookPreviewBackgroundGlass(lpparam.classLoader);
         hookFolderGlassAndMorph(lpparam.classLoader);
         hookFolderAnimationManager(lpparam.classLoader);
@@ -97,7 +98,54 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.5.3: Centered Optical-Frost Folder + Smooth Close + Clean Drawer active");
+        XposedBridge.log("feka-launcher-fx v1.6.0: 4x6 Grid + 5-Icon Dock + Vibrant Optical Frost Glass active");
+    }
+
+    /** Override Trebuchet's 4_by_5 GridOption into a genuine 4x6 grid with 5 hotseat dock icons */
+    private void hookGrid4x6Hotseat5(ClassLoader cl) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.InvariantDeviceProfile", cl,
+                    "initGridForDisplayOption",
+                    "com.android.launcher3.util.DisplayController$Info",
+                    "com.android.launcher3.InvariantDeviceProfile$DisplayOption",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object displayOpt = param.args[1];
+                                if (displayOpt == null) return;
+                                Object grid = XposedHelpers.getObjectField(displayOpt, "grid");
+                                if (grid == null) return;
+                                int cols = getIntFieldSafe(grid, "numColumns", -1);
+                                int rows = getIntFieldSafe(grid, "numRows", -1);
+                                if (cols == 4 && (rows == 5 || rows == 6)) {
+                                    setIntFieldSafe(grid, "numRows", 6);
+                                    setIntFieldSafe(grid, "numHotseatIcons", 5);
+                                    setIntFieldSafe(grid, "numDatabaseHotseatIcons", 5);
+                                    XposedBridge.log("feka-launcher-fx v1.6.0: patched GridOption 4x5 -> 4x6, hotseat=5");
+                                }
+                            } catch (Throwable t) {
+                                XposedBridge.log("feka-launcher-fx: GridOption patch err: " + t.getMessage());
+                            }
+                        }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object idp = param.thisObject;
+                                if (idp == null) return;
+                                if (getIntFieldSafe(idp, "numColumns", -1) == 4) {
+                                    setIntFieldSafe(idp, "numRows", 6);
+                                    setIntFieldSafe(idp, "numShownHotseatIcons", 5);
+                                    setIntFieldSafe(idp, "numDatabaseHotseatIcons", 5);
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log("feka-launcher-fx: skip initGridForDisplayOption (" + t.getMessage() + ")");
+        }
     }
 
     private static View getDragLayerSafe(View ref) {
@@ -248,8 +296,8 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                 c.restoreToCount(save);
             }
 
-            // Ultra-creamy 3-pass box blur (radius 6 at 1/8 res => ~48px silky optical frost)
-            fastBoxBlur(bmp, 6, 3);
+            // Sweet-spot optical frosted acrylic blur (radius 5, 2 passes at 1/4 res => ~20px glowing bokeh!)
+            fastBoxBlur(bmp, 5, 2);
 
             sBlurredBackdrop = bmp;
             sBackdropW = dw;
@@ -361,16 +409,17 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
             canvas.drawColor(0xFF061A24);
         }
 
-        // 2. Rustify muted deep-teal frosted glass tint (matches dock pill + Rustify sidebar!)
+        // 2. Translucent Rustify muted deep-teal frost tint (~38-45% opacity so blurred
+        //    icons & wallpaper bokeh shine clearly through the frosted glass!)
         GLASS_FILL.setShader(new LinearGradient(
                 0f, 0f, 0f, h,
-                0xAE1D3847, 0xC2051822, Shader.TileMode.CLAMP));
+                0x621C3C4C, 0x74061B26, Shader.TileMode.CLAMP));
         canvas.drawRect(0f, 0f, w, h, GLASS_FILL);
 
         // 3. Cloudy inner white frost glow along top & bottom edges (matches < | > pill ref!)
         GLASS_FROST.setShader(new LinearGradient(
                 0f, 0f, 0f, h,
-                new int[]{0x32FFFFFF, 0x06FFFFFF, 0x04FFFFFF, 0x2AE2F1F5},
+                new int[]{0x30FFFFFF, 0x05FFFFFF, 0x04FFFFFF, 0x26E2F1F5},
                 new float[]{0f, 0.24f, 0.74f, 1f},
                 Shader.TileMode.CLAMP));
         canvas.drawRect(0f, 0f, w, h, GLASS_FROST);
@@ -971,10 +1020,10 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 View hotseat = (View) param.thisObject;
                                 if (hotseat == null) return;
                                 if (!(hotseat.getBackground() instanceof LiquidGlassDrawable)) {
-                                    int padH = (int) dp(hotseat, 10f);
+                                    int padH = (int) dp(hotseat, 8f);
                                     int padV = (int) dp(hotseat, 6f);
                                     hotseat.setBackground(new LiquidGlassDrawable(
-                                            dp(hotseat, 34f),
+                                            dp(hotseat, 32f),
                                             dp(hotseat, 1.15f),
                                             0x99243A47,
                                             0xA6091B24
@@ -990,7 +1039,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 ViewGroup.LayoutParams lp = hotseat.getLayoutParams();
                                 if (lp instanceof ViewGroup.MarginLayoutParams) {
                                     ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
-                                    int wantH = (int) dp(hotseat, 14f);
+                                    int wantH = (int) dp(hotseat, 10f);
                                     if (mlp.leftMargin != wantH || mlp.rightMargin != wantH) {
                                         mlp.leftMargin = wantH;
                                         mlp.rightMargin = wantH;
