@@ -60,7 +60,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
     private static final OvershootInterpolator ITEM_INTERP = new OvershootInterpolator(1.6f);
     private static final Interpolator FOLDER_OPEN_INTERP = new PathInterpolator(0.16f, 1.0f, 0.28f, 1.0f);
     private static final Interpolator FOLDER_CLOSE_INTERP = new PathInterpolator(0.32f, 0.0f, 0.16f, 1.0f);
-    private static final float HOTSEAT_LIFT_DP = 34f; // native 26dp bottom inset + 34dp lift => ~60dp clear!
+    private static final float HOTSEAT_LIFT_DP = 36f; // native bottomMargin => never squashes icons or gets reset!
 
     private static final ExecutorService BLUR_EXEC = Executors.newSingleThreadExecutor();
     private static int[] sBlurSrcBuf = null;
@@ -119,7 +119,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.7.1: Wider Raised 5-Dock + Zero-Jank 120Hz + 1:1 Square 4x6 active");
+        XposedBridge.log("feka-launcher-fx v1.7.2: Native-Margin Raised Wide 5-Dock + Off-Thread Frost + 1:1 4x6 active");
     }
 
     /**
@@ -332,7 +332,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                 v.setAlpha(1.0f);
                 v.setScaleX(1.0f);
                 v.setScaleY(1.0f);
-                v.setTranslationY(id.equals("hotseat") ? -dp(ref, HOTSEAT_LIFT_DP) : 0f);
+                v.setTranslationY(0f);
             }
         } catch (Throwable ignored) {}
     }
@@ -1127,9 +1127,9 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
-    /** Clean transparent floating 5-icon dock — wider even spacing & lifted higher above gesture bar */
+    /** Clean transparent floating 5-icon dock — max width spacing & native bottomMargin lift */
     private void hookHotseatLiquidGlass(ClassLoader cl) {
-        // Widen horizontal dock space: reduce native 26dp side padding down to 6dp while preserving bottom inset!
+        // Widen horizontal dock space: zero out native 26dp side padding for max 5-icon gap!
         try {
             XposedHelpers.findAndHookMethod(
                     "com.android.launcher3.DeviceProfile", cl, "getHotseatLayoutPadding",
@@ -1141,10 +1141,9 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 Object res = param.getResult();
                                 if (res instanceof Rect) {
                                     Rect r = (Rect) res;
-                                    // Keep r.bottom intact (71px / 26dp); widen left/right for crisp 5-icon gaps!
-                                    int side = Math.min(r.left, 16);
-                                    r.left = side;
-                                    r.right = side;
+                                    // Keep r.bottom intact (71px / 26dp) so icons stay crisp full size!
+                                    r.left = 0;
+                                    r.right = 0;
                                 }
                             } catch (Throwable ignored) {}
                         }
@@ -1168,13 +1167,15 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                                 if (Build.VERSION.SDK_INT >= 31) {
                                     hotseat.setRenderEffect(null);
                                 }
-                                hotseat.setTranslationY(-dp(hotseat, HOTSEAT_LIFT_DP));
+                                // Native bottomMargin can NEVER be reset by StateManager/AllApps transitions!
                                 ViewGroup.LayoutParams lp = hotseat.getLayoutParams();
                                 if (lp instanceof ViewGroup.MarginLayoutParams) {
                                     ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
-                                    if (mlp.leftMargin != 0 || mlp.rightMargin != 0) {
+                                    int wantBot = (int) dp(hotseat, HOTSEAT_LIFT_DP);
+                                    if (mlp.leftMargin != 0 || mlp.rightMargin != 0 || mlp.bottomMargin != wantBot) {
                                         mlp.leftMargin = 0;
                                         mlp.rightMargin = 0;
+                                        mlp.bottomMargin = wantBot;
                                         hotseat.setLayoutParams(mlp);
                                     }
                                 }
