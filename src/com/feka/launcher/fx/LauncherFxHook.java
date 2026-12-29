@@ -146,7 +146,21 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.8.0: HyperOS 4 Super Folders 2x2 + Soft Light Sheen + 1:1 4x6 active");
+        XposedBridge.log("feka-launcher-fx v1.8.1: Native 2x2 Super Folders + Soft Light Sheen + 1:1 4x6 active");
+    }
+
+    private static boolean shouldBeSuperFolder(Object folderIcon) {
+        try {
+            Object info = XposedHelpers.getObjectField(folderIcon, "mInfo");
+            if (info == null) return false;
+            int id = getIntFieldSafe(info, "id", -1);
+            if (id == 100 || id == 103) return true; // Social & Dev & Root hero Super Folders
+            int sx = getIntFieldSafe(info, "spanX", 1);
+            int sy = getIntFieldSafe(info, "spanY", 1);
+            return sx >= 2 && sy >= 2;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean isSuperFolderIcon(Object folderIcon) {
@@ -231,6 +245,39 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
      *   - 1 translucent mini-cluster pill (bottom-right) with up to 4 tiny previews (tap opens folder!)
      */
     private void hookSuperFolders2x2(ClassLoader cl) {
+        // 0. Override Trebuchet's LoaderTask 1x1 clamp by promoting hero folders in CellLayout.addViewToCellLayout!
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.CellLayout", cl,
+                    "addViewToCellLayout",
+                    View.class, int.class, int.class,
+                    "com.android.launcher3.celllayout.CellLayoutLayoutParams",
+                    boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                View child = (View) param.args[0];
+                                Object lp = param.args[3];
+                                if (child == null || lp == null) return;
+                                if (!child.getClass().getSimpleName().equals("FolderIcon")) return;
+                                if (!shouldBeSuperFolder(child)) return;
+
+                                Object info = XposedHelpers.getObjectField(child, "mInfo");
+                                if (info != null) {
+                                    setIntFieldSafe(info, "spanX", 2);
+                                    setIntFieldSafe(info, "spanY", 2);
+                                }
+                                setIntFieldSafe(lp, "cellHSpan", 2);
+                                setIntFieldSafe(lp, "cellVSpan", 2);
+                                XposedBridge.log("feka-fx superfolder: promoted FolderIcon to 2x2!");
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log("feka-launcher-fx: skip addViewToCellLayout (" + t.getMessage() + ")");
+        }
+
         try {
             XposedHelpers.findAndHookMethod(
                     "com.android.launcher3.folder.FolderIcon", cl,
