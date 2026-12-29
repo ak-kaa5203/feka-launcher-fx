@@ -161,7 +161,7 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
         hookAllAppsNoBlurGlow(lpparam.classLoader);
         hookDepthNoGlobalBlur(lpparam.classLoader);
 
-        XposedBridge.log("feka-launcher-fx v1.9.1: Liquid Specular Glass + Drawer Glass 120fps (dispatchDraw) active");
+        XposedBridge.log("feka-launcher-fx v1.9.2: Unified Silky 120Hz Folder Close + Liquid Specular active");
     }
 
     private static boolean shouldBeSuperFolder(Object folderIcon) {
@@ -1272,7 +1272,79 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
             XposedBridge.log("feka-launcher-fx: skip Folder.animateOpen(List,int) (" + t.getMessage() + ")");
         }
 
-        // 4. Clean teardown on closeComplete (keep close morph 100% pure & snap-free!)
+        // 4. UNIFIED silky 120Hz Folder.animateClosed() — replaces Trebuchet's mismatched mClipPath
+        //    + broken 1x1 top-left corner pivot with ONE single GPU-matrix glide directly into
+        //    the exact center of the 2x2 Super Folder card (or 1x1 bubble)!
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.android.launcher3.folder.Folder", cl, "animateClosed",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                final View folder = (View) param.thisObject;
+                                if (folder == null) return;
+                                Object iconObj = XposedHelpers.getObjectField(folder, "mFolderIcon");
+                                View dragLayer = getDragLayerSafe(folder);
+                                if (!(iconObj instanceof View) || dragLayer == null) return;
+                                final View iconView = (View) iconObj;
+
+                                // Cancel any running Trebuchet AnimatorSet so zero animations fight
+                                try {
+                                    Method cancel = folder.getClass().getMethod("cancelRunningAnimations");
+                                    cancel.invoke(folder);
+                                } catch (Throwable ignored) {}
+                                setObjFieldSafe(folder, "mIsAnimatingClosed", Boolean.TRUE);
+                                setObjFieldSafe(folder, "mClipPath", null);
+
+                                // Compute exact icon center vs folder center in DragLayer coordinates
+                                int[] dlLoc = new int[2];
+                                int[] icLoc = new int[2];
+                                dragLayer.getLocationOnScreen(dlLoc);
+                                iconView.getLocationOnScreen(icLoc);
+
+                                float iconCx = (icLoc[0] - dlLoc[0]) + iconView.getWidth() * 0.5f;
+                                float iconCy = (icLoc[1] - dlLoc[1]) + iconView.getHeight() * 0.5f;
+                                float folderCx = folder.getLeft() + folder.getWidth() * 0.5f;
+                                float folderCy = folder.getTop() + folder.getHeight() * 0.5f;
+
+                                boolean isSf = isSuperFolderIcon(iconObj);
+                                float targetScale = isSf ? 0.44f : 0.24f;
+                                float targetTx = iconCx - folderCx;
+                                float targetTy = iconCy - folderCy;
+
+                                folder.setPivotX(folder.getWidth() * 0.5f);
+                                folder.setPivotY(folder.getHeight() * 0.5f);
+                                folder.animate().cancel();
+                                folder.animate()
+                                        .translationX(targetTx)
+                                        .translationY(targetTy)
+                                        .scaleX(targetScale)
+                                        .scaleY(targetScale)
+                                        .alpha(0f)
+                                        .setDuration(260L)
+                                        .setInterpolator(FOLDER_CLOSE_INTERP)
+                                        .withEndAction(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                try {
+                                                    Method done = folder.getClass().getDeclaredMethod("closeComplete", boolean.class);
+                                                    done.setAccessible(true);
+                                                    done.invoke(folder, Boolean.TRUE);
+                                                } catch (Throwable ignored) {}
+                                            }
+                                        })
+                                        .start();
+
+                                param.setResult(null);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log("feka-launcher-fx: skip Folder.animateClosed (" + t.getMessage() + ")");
+        }
+
+        // 5. Clean teardown on closeComplete (keep close morph 100% pure & snap-free!)
         try {
             XposedHelpers.findAndHookMethod(
                     "com.android.launcher3.folder.Folder", cl, "closeComplete",
@@ -1348,18 +1420,17 @@ public class LauncherFxHook implements IXposedHookLoadPackage {
                             try {
                                 boolean isOpening = (Boolean) param.args[0];
                                 Object res = param.getResult();
-                                if (res instanceof android.animation.AnimatorSet) {
+                                if (isOpening && res instanceof android.animation.AnimatorSet) {
+                                    // Keep startDelay & duration strictly in sync so open morph never desyncs!
                                     android.animation.AnimatorSet set = (android.animation.AnimatorSet) res;
+                                    final float factor = 1.65f;
                                     for (android.animation.Animator child : set.getChildAnimations()) {
-                                        if (child == null || child.getDuration() <= 0) continue;
-                                        if (isOpening) {
-                                            // Luxurious silky 120Hz open (no rushed snap!)
-                                            long scaled = Math.max(360L, Math.min(440L, Math.round(child.getDuration() * 2.3f)));
-                                            child.setDuration(scaled);
-                                        } else {
-                                            // Smooth buttery glide back into the exact bubble
-                                            long scaled = Math.max(280L, Math.min(400L, Math.round(child.getDuration() * 1.8f)));
-                                            child.setDuration(scaled);
+                                        if (child == null) continue;
+                                        if (child.getDuration() > 0) {
+                                            child.setDuration(Math.min(380L, Math.round(child.getDuration() * factor)));
+                                        }
+                                        if (child.getStartDelay() > 0) {
+                                            child.setStartDelay(Math.round(child.getStartDelay() * factor));
                                         }
                                     }
                                 }
