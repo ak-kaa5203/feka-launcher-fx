@@ -8,4 +8,8 @@ public final class XposedHelpers {
                                                          String methodName, Object... parameterTypesAndCallback) {
         return null;
     }
+    public static Object getObjectField(Object obj, String fieldName) {
+        return null;
+    }
+    public static void setObjectField(Object obj, String fieldName, Object value) {}
 }
